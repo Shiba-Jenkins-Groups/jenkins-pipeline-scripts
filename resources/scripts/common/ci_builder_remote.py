@@ -12,7 +12,8 @@ import sys
 
 BUILDER = "shiba-ci-components-buildkit"
 ENDPOINT = f"docker-container://{BUILDER}"
-IMAGE = "moby/buildkit@sha256:28a898719c18a33f4e8000685287fa36fd0dd9560c6440227d3a732d79bb41d8"
+# BuildKit v0.35.1 for linux/arm64, matching the managed Compose owner pin.
+IMAGE = "moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c"
 CONFIG_PATH = "/etc/buildkit/buildkitd.toml"
 CACHE_PATH = "/var/lib/buildkit"
 CACHE_VOLUME = f"{BUILDER}-cache"

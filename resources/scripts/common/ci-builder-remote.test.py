@@ -9,6 +9,8 @@ import ci_builder_remote as builder
 
 
 POLICY = Path(__file__).with_name("ci-builder.toml")
+MANAGED_COMPOSE_IMAGE = "moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c"
+PREVIOUS_IMAGE = "moby/buildkit@sha256:28a898719c18a33f4e8000685287fa36fd0dd9560c6440227d3a732d79bb41d8"
 MOUNTS = [
     {"Destination": builder.CACHE_PATH, "Type": "volume", "Name": builder.CACHE_VOLUME, "RW": True},
     {"Destination": builder.CONFIG_PATH, "Type": "bind", "RW": False},
@@ -17,7 +19,7 @@ OWNER = "\t".join((
     "a" * 64,
     f"/{builder.BUILDER}",
     "true",
-    builder.IMAGE,
+    MANAGED_COMPOSE_IMAGE,
     builder.BUILDER,
     "buildkit",
     '["--config","/etc/buildkit/buildkitd.toml","--allow-insecure-entitlement=network.host"]',
@@ -31,7 +33,7 @@ Nodes:
 Name:             {builder.BUILDER}0
 Endpoint:         {builder.ENDPOINT}
 Status:           running
-BuildKit version: v0.32.2
+BuildKit version: v0.35.1
 Platforms:        linux/arm64
 """
 MISSING = f'ERROR: no builder "{builder.BUILDER}" found'
@@ -51,9 +53,18 @@ class RemoteBuilderTest(unittest.TestCase):
             mock.call("exec", "a" * 64, "sha256sum", builder.CONFIG_PATH), docker.call_args_list[-1]
         )
 
+    def test_previous_and_unrelated_immutable_digests_are_rejected(self):
+        unexpected_images = [PREVIOUS_IMAGE, "moby/buildkit@sha256:" + "a" * 64]
+        for image in unexpected_images:
+            owner = OWNER.replace(MANAGED_COMPOSE_IMAGE, image)
+            with self.subTest(image=image), mock.patch.object(builder, "docker", return_value=result(owner)) as docker:
+                with self.assertRaisesRegex(RuntimeError, "pinned image and config"):
+                    builder.verify_owner(POLICY)
+                docker.assert_called_once()
+
     def test_wrong_owner_stopped_owner_or_changed_policy_are_rejected(self):
         for owner in (
-            OWNER.replace(builder.IMAGE, "moby/buildkit:latest"),
+            OWNER.replace(MANAGED_COMPOSE_IMAGE, "moby/buildkit:latest"),
             OWNER.replace("\ttrue\t", "\tfalse\t"),
             OWNER.replace("\tbuildkit\t", "\tother\t"),
             OWNER.replace("/etc/buildkit/buildkitd.toml", "/tmp/buildkitd.toml"),
