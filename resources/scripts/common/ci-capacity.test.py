@@ -71,9 +71,9 @@ class AdmissionTest(unittest.TestCase):
         self.assertEqual(0, result)
         self.assertEqual([], calls)
         self.assertFalse(report["reclaim"]["attempted"])
-        self.assertEqual(19, report["threshold_gib"]["early_gate"])
+        self.assertEqual(25, report["threshold_gib"]["early_gate"])
         self.assertEqual(3, report["threshold_gib"]["observed_build_peak_rounded_up"])
-        self.assertEqual(4, report["threshold_gib"]["provisional_margin"])
+        self.assertEqual(10, report["threshold_gib"]["provisional_margin"])
         self.assertEqual(20, report["threshold_gib"]["builder_gc_target_free"])
 
     def test_observe_enforces_app_capacity_boundaries(self):
@@ -95,8 +95,8 @@ class AdmissionTest(unittest.TestCase):
                 return run(command + ["--nodes-file", str(nodes), "--summaries-file", str(summaries),
                                       "--docker-file", str(docker)], check=check)
 
-            for available, expected in ((19 * module.GIB - 1, "BLOCKED"),
-                                        (19 * module.GIB, "WARNING"), (20 * module.GIB, "OK")):
+            for available, expected in ((25 * module.GIB - 1, "BLOCKED"),
+                                        (25 * module.GIB, "WARNING"), (26 * module.GIB, "OK")):
                 with self.subTest(available=available):
                     summaries.write_text(json.dumps({"k3d": {"node": {"fs": {
                         "capacityBytes": 90 * module.GIB, "availableBytes": available,
@@ -104,8 +104,8 @@ class AdmissionTest(unittest.TestCase):
                     with mock.patch.object(module, "run", side_effect=observe_fixture):
                         report = module.observe(SCRIPT.with_name("k3d-capacity.py"), output)
                     self.assertEqual(expected, report["status"])
-                    self.assertEqual(19, report["thresholds"]["block_free_gib"])
-                    self.assertEqual(20, report["thresholds"]["warn_free_gib"])
+                    self.assertEqual(25, report["thresholds"]["block_free_gib"])
+                    self.assertEqual(26, report["thresholds"]["warn_free_gib"])
 
     def test_low_capacity_prunes_dedicated_old_cache_once_then_rechecks(self):
         inspect = mock.Mock(returncode=0, stdout="Name: shiba-app-ci\nDriver: docker-container\n", stderr="")
@@ -149,8 +149,8 @@ class AdmissionTest(unittest.TestCase):
 
     def test_waits_for_async_k3d_reclaim_then_passes(self):
         inspect = mock.Mock(returncode=0, stdout="Name: shiba-app-ci\nDriver: docker-container\n", stderr="")
-        blocked = self.capacity("BLOCKED", 18)
-        recovered = self.capacity("WARNING", 19, used_percent=79)
+        blocked = self.capacity("BLOCKED", 24)
+        recovered = self.capacity("WARNING", 25, used_percent=76)
         result, report, calls = self.invoke([blocked, blocked, recovered], inspect)
         self.assertEqual(0, result)
         self.assertEqual("PASS", report["status"])
@@ -161,7 +161,7 @@ class AdmissionTest(unittest.TestCase):
 
     def test_persistent_low_capacity_times_out_without_broadening_reclaim(self):
         inspect = mock.Mock(returncode=0, stdout="Name: shiba-app-ci\nDriver: docker-container\n", stderr="")
-        blocked = self.capacity("BLOCKED", 18)
+        blocked = self.capacity("BLOCKED", 24)
         result, report, calls = self.invoke([blocked] * 14, inspect)
         self.assertEqual(2, result)
         self.assertEqual("timeout", report["recovery_wait"]["outcome"])
@@ -180,7 +180,7 @@ class AdmissionTest(unittest.TestCase):
 
     def test_disk_pressure_never_waits(self):
         inspect = mock.Mock(returncode=0, stdout="Name: shiba-app-ci\nDriver: docker-container\n", stderr="")
-        blocked = self.capacity("BLOCKED", 18, disk_pressure="True")
+        blocked = self.capacity("BLOCKED", 25, disk_pressure="True")
         result, report, _calls = self.invoke([blocked, blocked], inspect)
         self.assertEqual(2, result)
         self.assertFalse(report["recovery_wait"]["attempted"])
