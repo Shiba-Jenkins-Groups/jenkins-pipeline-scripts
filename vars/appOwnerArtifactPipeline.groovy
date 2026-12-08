@@ -52,6 +52,14 @@ test -z "$(git status --porcelain --untracked-files=no)"
                         sh '''#!/usr/bin/env bash
 set -euo pipefail
 export WORKSPACE="$PWD"
+# The shared image's Go cache can be owned by another agent UID.
+owner_go_root="$(mktemp -d "$WORKSPACE/.owner-go.XXXXXXXX")"
+export GOPATH="$owner_go_root/gopath"
+export GOCACHE="$owner_go_root/build"
+export GOMODCACHE="$owner_go_root/modules"
+mkdir -m 700 "$GOPATH" "$GOCACHE" "$GOMODCACHE"
+# Keep downloaded module directories removable by the workspace cleanup.
+export GOFLAGS="${GOFLAGS:+$GOFLAGS }-modcacherw"
 . ./go-pipeline.env
 go vet -mod=readonly ./cmd/service-control-owner ./internal/hostcontrol
 go test -mod=readonly ./cmd/service-control-owner ./internal/hostcontrol
