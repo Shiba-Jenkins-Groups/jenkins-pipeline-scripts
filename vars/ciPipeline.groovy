@@ -785,6 +785,7 @@ def loadDeliveryScripts(boolean compact) {
         'scripts/common/release-candidate.py',
         'scripts/common/release-evidence.py',
         'scripts/common/release-gate.py',
+        'scripts/common/xml_limits.py',
         'scripts/common/runtime-image-verify.py',
     ]
     for (lang in LANGUAGES) {

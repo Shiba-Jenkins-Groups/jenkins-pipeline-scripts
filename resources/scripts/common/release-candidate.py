@@ -56,9 +56,18 @@ def run_stage(root, name, command):
     reports = [record_file(root, base.with_suffix('.log'))]
     if name == 'Test':
         report = root / 'reports/junit/go-tests.xml'
-        failures = junit_failures(report.read_bytes())
+        bounded = os.environ.get('RELEASE_CANDIDATE_MODE') == 'controlled-compose-v2'
+        if bounded:
+            require(report.is_file() and not report.is_symlink() and report.resolve().is_relative_to(root.resolve()),
+                    'unsafe candidate artifact')
+            xml_limits = adapter.module('candidate_xml_limits', 'xml_limits.py')
+            raw_report = xml_limits.read_file(report, gate.InvalidEvidence)
+            failures = xml_limits.validate(raw_report, gate.InvalidEvidence)
+            report_record = {'path': str(report.relative_to(root)), 'sha256': hashlib.sha256(raw_report).hexdigest()}
+        else:
+            failures = junit_failures(report.read_bytes())
         require(result.returncode in {0, 1} and (result.returncode == 0 or failures > 0), 'test command failed without assertion evidence')
-        reports.append(record_file(root, report))
+        reports.append(report_record if bounded else record_file(root, report))
     elif name == 'Fast Contract Test':
         require(result.returncode in {0, 1}, 'contract test execution failed')
         failures = int(result.returncode != 0)
