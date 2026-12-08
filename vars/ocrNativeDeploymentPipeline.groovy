@@ -89,15 +89,48 @@ receipt=json.loads(pathlib.Path('runtime-receipt.json').read_text())
 assert receipt['schema']=='ocr-native-deployment-v1' and receipt['state']=='succeeded'
 assert receipt['owner_reactivated'] is True
 schema=plan.get('schema')
-if schema in {'managed-recognition-runtime-binding-refresh/v1','managed-recognition-runtime-binding-refresh/v2'}:
-    assert receipt['route']=='recognition_runtime_binding' and receipt['ocr_replacement_submitted'] is False
+handoff_schema='managed-recognition-binding-refresh/v1'
+if schema in {handoff_schema,'managed-recognition-runtime-binding-refresh/v1','managed-recognition-runtime-binding-refresh/v2'}:
+    route='recognition_handoff_binding' if schema==handoff_schema else 'recognition_runtime_binding'
+    assert receipt['route']==route and receipt['ocr_replacement_submitted'] is False
     refresh=receipt['recognition_refresh']
     assert refresh['state'] in {'binding_committed', 'binding_committed_unready'}
     assert refresh['binding_committed'] is True and refresh['file_mutated'] is True
     assert refresh['platform_mutated'] is False and refresh['maintenance_released'] is True
     assert receipt['binding_checkpoint']['state']==refresh['state']
     assert receipt['operation_id']==refresh['operation_id']==plan['operation_id']
-    if schema=='managed-recognition-runtime-binding-refresh/v2':
+    if schema==handoff_schema:
+        assert type(plan['schema_version']) is int and plan['schema_version']==1
+        assert refresh['state']=='binding_committed' and receipt['recognition_status']['contract_health']=='ready'
+        checkpoint=receipt['binding_checkpoint']
+        assert type(checkpoint['schema_version']) is int and checkpoint=={
+            'schema_version':1,'operation_id':plan['operation_id'],'state':'binding_committed',
+            'target_config_sha256':plan['target_config']['sha256'],'new_intent_sha256':plan['new_intent']['sha256']}
+        handoff=plan['handoff_receipt']
+        handoff_raw=pathlib.Path(handoff['path']).read_bytes()
+        assert hashlib.sha256(handoff_raw).hexdigest()==handoff['sha256']
+        prior_revision=json.loads(handoff_raw)['context']['current_revision']
+        target_revision=plan['expected_revision']
+        assert type(prior_revision) is int and type(target_revision) is int and prior_revision+1==target_revision
+        expected={
+            'schema':'recognition-signed-handoff-validation/v1','operation_id':plan['operation_id'],
+            'handoff_receipt':handoff,'native_ci_receipt':{'path':request['ci_receipt'],'sha256':request['ci_receipt_sha256']},
+            'authority_id':plan['expected_authority'],'prior_revision':prior_revision,'target_revision':target_revision,
+            'target_manifest_sha256':plan['expected_manifest_sha256'],'target_source_commit':plan['expected_source_commit'],
+            'observed_recognition':{'id':plan['expected_container_id'],'image':plan['expected_image'],
+                'image_id':plan['expected_image_id'],'running':True,'started_at':plan['expected_started_at']}}
+        validations=receipt['handoff_binding_validations']
+        digest_field='authenticated_api_response_canonical_json_sha256'
+        assert isinstance(validations,list) and len(validations)==2
+        for validation in validations:
+            assert set(validation)==set(expected)|{digest_field}
+            assert {key:validation[key] for key in expected}==expected
+            assert type(validation['prior_revision']) is int and type(validation['target_revision']) is int
+            assert validation['observed_recognition']['running'] is True
+            digests=validation[digest_field]
+            assert set(digests)=={'/v1/manifests/current','/v1/capabilities','/readyz'}
+            assert all(re.fullmatch(r'[0-9a-f]{64}',digest) for digest in digests.values())
+    elif schema=='managed-recognition-runtime-binding-refresh/v2':
         assert plan['schema_version']==2 and refresh['state']=='binding_committed'
         assert receipt['recognition_status']['contract_health']=='ready'
         assert len(receipt['restart_continuity_validations'])==2
