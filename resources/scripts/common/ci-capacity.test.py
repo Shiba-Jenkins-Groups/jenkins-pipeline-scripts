@@ -74,7 +74,7 @@ class AdmissionTest(unittest.TestCase):
         self.assertEqual(25, report["threshold_gib"]["early_gate"])
         self.assertEqual(3, report["threshold_gib"]["observed_build_peak_rounded_up"])
         self.assertEqual(10, report["threshold_gib"]["provisional_margin"])
-        self.assertEqual(20, report["threshold_gib"]["builder_gc_target_free"])
+        self.assertEqual(27, report["threshold_gib"]["builder_gc_target_free"])
 
     def test_observe_enforces_app_capacity_boundaries(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -115,6 +115,8 @@ class AdmissionTest(unittest.TestCase):
         self.assertEqual(1, len(prunes))
         self.assertEqual("shiba-app-ci", prunes[0][prunes[0].index("--builder") + 1])
         self.assertEqual("until=24h", prunes[0][prunes[0].index("--filter") + 1])
+        self.assertEqual(str(27 * module.GIB), prunes[0][prunes[0].index("--min-free-space") + 1])
+        self.assertEqual(str(2 * module.GIB), prunes[0][prunes[0].index("--reserved-space") + 1])
         self.assertNotIn("--all", prunes[0])
         self.assertTrue(report["reclaim"]["attempted"])
 
