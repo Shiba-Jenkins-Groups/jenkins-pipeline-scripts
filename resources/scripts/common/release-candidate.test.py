@@ -330,7 +330,9 @@ class CandidateTests(unittest.TestCase):
                     [{'name': adapter.FINALIZE, 'status': 'NOT_EXECUTED'}, {'name': 'Develop Image Verification', 'status': 'NOT_EXECUTED'}]}
         image = f"APP_NAME={gate.PRODUCT}\nBRANCH=prod\nBUILD_NUMBER=1\nAPP_VERSION=1.0.32\nIMAGE_REF={self.evidence['image_ref']}\nIMAGE_DIGEST={self.fixture.digest}\n"
         manifest = dict(self.evidence, schema_version=1, product=gate.PRODUCT)
-        def get(base, suffix):
+        def get(base, suffix, *, max_xml_bytes=None):
+            expected = adapter.xml_limits.JUNIT_BYTES if suffix.endswith('/artifact/junit.xml') else None
+            self.assertEqual(max_xml_bytes, expected)
             if suffix.endswith('api/json'): return gate.canonical(built)
             if suffix.endswith('wfapi/describe'): return gate.canonical(workflow)
             if suffix.endswith('artifact/image-ref.txt'): return image.encode()

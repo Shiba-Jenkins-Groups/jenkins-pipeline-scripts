@@ -107,8 +107,13 @@ class RoutingCLI(unittest.TestCase):
                 "offline": False, "temporarilyOffline": False, "numExecutors": 1}]}).encode(),
         }
 
-        def get(base, suffix):
+        def get(base, suffix, *, max_xml_bytes=None):
             self.assertEqual(base, "http://jenkins.invalid")
+            limits = {
+                "/job/shiba-go-ditch-api-project/job/prod/config.xml": E.xml_limits.BRANCH_XML_BYTES,
+                owner_prefix + "config.xml": E.xml_limits.OWNER_XML_BYTES,
+            }
+            self.assertEqual(max_xml_bytes, limits.get(suffix))
             calls.append(suffix)
             return responses[suffix]
 

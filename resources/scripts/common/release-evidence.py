@@ -26,6 +26,7 @@ def module(name, filename):
 
 gate = module("release_gate", "release-gate.py")
 require = gate.require
+xml_limits = gate.xml_limits
 RELEASE_FOLDER = "shiba-release-automation"
 STAGES = ["Checkout", "Load Scripts", "Detect", "Early Capacity Admission", "Secret Scan", "Build", "Test",
           "Fast Contract Test", "Dependency Scan", "Package / Publish / Tag", "Docker Build",
@@ -169,13 +170,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # Never forward the Jenkins credential to another endpoint.
 
 
-def jenkins_get(base, suffix):
+def jenkins_get(base, suffix, *, max_xml_bytes=None):
     parsed = urllib.parse.urlsplit(base)
     require(parsed.scheme in {"http", "https"} and parsed.hostname and not parsed.username,
             "invalid Jenkins API URL")
     auth = base64.b64encode((os.environ["JENKINS_API_USER"] + ":" + os.environ["JENKINS_API_TOKEN"]).encode()).decode()
     req = urllib.request.Request(base.rstrip("/") + suffix, headers={"Authorization": "Basic " + auth})
     with urllib.request.build_opener(NoRedirect).open(req, timeout=30) as response:
+        if max_xml_bytes is not None:
+            return xml_limits.read_limited(response, max_xml_bytes, gate.InvalidEvidence)
         return response.read()
 
 
@@ -190,20 +193,27 @@ def inspect(base, branch, number, candidate_root=None, lean=False):
     candidate = json.loads(jenkins_get(base, prefix + 'artifact/.pipeline/candidate.json')) if candidate_root is not None else None
     result = completed_build(build, workflow, image, branch, number, release, candidate, lean)
     if candidate is not None:
-        def fetch(record):
+        def fetch(record, *, junit=False):
             path = Path(record['path'])
             require(not path.is_absolute() and '..' not in path.parts and re.fullmatch(r'[A-Za-z0-9_./-]+', str(path)), 'unsafe candidate report path')
             target = candidate_root / path
             target.parent.mkdir(parents=True, exist_ok=True)
             require(target.resolve().is_relative_to(candidate_root.resolve()), 'candidate report escapes root')
-            raw = jenkins_get(base, prefix + 'artifact/' + str(path))
+            url_path = prefix + 'artifact/' + str(path)
+            if junit or path.as_posix() == 'reports/junit/go-tests.xml':
+                raw = jenkins_get(base, url_path, max_xml_bytes=xml_limits.JUNIT_BYTES)
+            else:
+                raw = jenkins_get(base, url_path)
             require(hashlib.sha256(raw).hexdigest() == record['sha256'], 'candidate artifact checksum mismatch')
             with target.open('xb') as out: out.write(raw)
             return raw
         fetch(result['artifact'])
         for record in result['stage_checks']:
             value = json.loads(fetch(record))
-            for report in value['reports']: fetch(report)
+            if value.get('stage') == 'Test':
+                require(len(value['reports']) == 2, 'test assertions report missing')
+            for index, report in enumerate(value['reports']):
+                fetch(report, junit=value.get('stage') == 'Test' and index == 1)
     return result
 
 
@@ -224,6 +234,10 @@ def bind_source(identity, source, root):
 
 
 def prod_routing(xml):
+    return xml_limits.validate('prod-routing', xml, gate.InvalidEvidence)
+
+
+def _prod_routing(xml):
     root = ET.fromstring(xml)
     properties = root.findall(".//jenkins.branch.NoTriggerBranchProperty")
     require(len(properties) == 1, "prod automatic SCM triggers are not suppressed")
@@ -239,6 +253,12 @@ def prod_routing(xml):
 
 
 def owner_library_routing(xml, expected_revision):
+    require(isinstance(expected_revision, str) and gate.SHA.fullmatch(expected_revision),
+            "invalid expected deployment library revision")
+    return xml_limits.validate('owner-routing', xml, gate.InvalidEvidence, expected_revision)
+
+
+def _owner_library_routing(xml, expected_revision):
     """Verify the fixed owner's literal Library and config pins, without Groovy execution.
 
     The centrally managed owner has one supported script shape: a literal
@@ -496,10 +516,12 @@ def main():
         if args.command == "check-routing":
             if args.library_revision is not None:
                 require(gate.SHA.fullmatch(args.library_revision), "invalid expected deployment library revision")
-            prod_routing(jenkins_get(args.jenkins_url, f"/job/{gate.PRODUCT}/job/prod/config.xml"))
+            prod_routing(jenkins_get(args.jenkins_url, f"/job/{gate.PRODUCT}/job/prod/config.xml",
+                                    max_xml_bytes=xml_limits.BRANCH_XML_BYTES))
             if args.library_revision is not None:
                 owner_library_routing(jenkins_get(args.jenkins_url,
-                    f"/job/{RELEASE_FOLDER}/job/{gate.PRODUCT}-prod-deploy/config.xml"), args.library_revision)
+                    f"/job/{RELEASE_FOLDER}/job/{gate.PRODUCT}-prod-deploy/config.xml",
+                    max_xml_bytes=xml_limits.OWNER_XML_BYTES), args.library_revision)
             runtime_ready(json.loads(jenkins_get(args.jenkins_url, f"/job/{RELEASE_FOLDER}/job/{gate.PRODUCT}-prod-deploy/api/json")),
                           json.loads(jenkins_get(args.jenkins_url, "/computer/api/json?depth=1")), args.deployment_label)
         elif args.command == "inspect":

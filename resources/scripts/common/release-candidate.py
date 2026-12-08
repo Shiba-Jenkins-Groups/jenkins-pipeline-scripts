@@ -14,6 +14,8 @@ spec = importlib.util.spec_from_file_location('candidate_evidence', Path(__file_
 adapter = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(adapter)
 gate, require = adapter.gate, adapter.require
+
+xml_limits = gate.xml_limits
 STAGES = {'Test': 'test', 'Fast Contract Test': 'contract', 'Dependency Scan': 'dependency',
           'Image Scan': 'image', 'Harbor Vulnerability Report': 'harbor'}
 
@@ -26,6 +28,10 @@ def record_file(root, path):
 
 
 def junit_failures(raw):
+    return xml_limits.validate('candidate-junit', raw, gate.InvalidEvidence)
+
+
+def _junit_failures(raw):
     root = ET.fromstring(raw)
     require(root.tag in {'testsuite', 'testsuites'}, 'invalid test report')
     cases = list(root.iter('testcase'))
@@ -56,9 +62,11 @@ def run_stage(root, name, command):
     reports = [record_file(root, base.with_suffix('.log'))]
     if name == 'Test':
         report = root / 'reports/junit/go-tests.xml'
-        failures = junit_failures(report.read_bytes())
+        require(report.is_file() and not report.is_symlink() and report.resolve().is_relative_to(root.resolve()), 'unsafe candidate artifact')
+        raw_report = xml_limits.read_file(report, xml_limits.JUNIT_BYTES, gate.InvalidEvidence)
+        failures = junit_failures(raw_report)
         require(result.returncode in {0, 1} and (result.returncode == 0 or failures > 0), 'test command failed without assertion evidence')
-        reports.append(record_file(root, report))
+        reports.append({'path': str(report.relative_to(root)), 'sha256': hashlib.sha256(raw_report).hexdigest()})
     elif name == 'Fast Contract Test':
         require(result.returncode in {0, 1}, 'contract test execution failed')
         failures = int(result.returncode != 0)

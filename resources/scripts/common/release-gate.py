@@ -10,11 +10,16 @@ import argparse
 import datetime as dt
 import hashlib
 import hmac
+import importlib.util
 import json
 import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+xml_spec = importlib.util.spec_from_file_location("xml_limits", Path(__file__).with_name("xml_limits.py"))
+xml_limits = importlib.util.module_from_spec(xml_spec)
+xml_spec.loader.exec_module(xml_limits)
 
 
 PRODUCT = "shiba-go-ditch-api-project"
@@ -119,12 +124,13 @@ def native_findings(scanner, native, digest):
     return findings
 
 
-def verified_bytes(root, record):
+def verified_bytes(root, record, *, max_xml_bytes=None):
     relative = Path(record["path"])
     require(not relative.is_absolute() and ".." not in relative.parts, "unsafe report path")
     path = (root / relative).resolve()
     require(path.is_relative_to(root.resolve()), "report escapes evidence directory")
-    raw = path.read_bytes()
+    raw = (path.read_bytes() if max_xml_bytes is None
+           else xml_limits.read_file(path, max_xml_bytes, InvalidEvidence))
     require(hashlib.sha256(raw).hexdigest() == record["sha256"], "report checksum mismatch")
     return raw
 
@@ -134,6 +140,13 @@ def verified_report(root, record):
     value = json.loads(raw)
     require(isinstance(value, dict), "report must be a JSON object")
     return value
+
+
+def _junit_failures(raw):
+    xml = ET.fromstring(raw)
+    cases = list(xml.iter('testcase'))
+    require(cases and not list(xml.iter('error')) and any(c.find('skipped') is None for c in cases), 'test execution incomplete')
+    return len(list(xml.iter('failure')))
 
 
 def stage_findings(evidence, policy, root):
@@ -154,15 +167,16 @@ def stage_findings(evidence, policy, root):
                 and record.get('job') == evidence['job'] and record.get('build') == evidence['build'], 'stage evidence identity mismatch')
         rc = record['exit_code']
         require(type(rc) is int and rc in {0, 1}, 'stage execution error cannot be waived')
-        reports = [verified_bytes(root, ref) for ref in record['reports']]
+        if name == 'Test':
+            require(len(record['reports']) == 2, 'test assertions report missing')
+        reports = [
+            verified_bytes(root, ref, max_xml_bytes=xml_limits.JUNIT_BYTES if name == 'Test' and index == 1 else None)
+            for index, ref in enumerate(record['reports'])
+        ]
         require(reports and all(reports), 'missing stage report')
         count = 0
         if name == 'Test':
-            require(len(reports) == 2, 'test assertions report missing')
-            xml = ET.fromstring(reports[1])
-            cases = list(xml.iter('testcase'))
-            require(cases and not list(xml.iter('error')) and any(c.find('skipped') is None for c in cases), 'test execution incomplete')
-            count = len(list(xml.iter('failure')))
+            count = xml_limits.validate('gate-junit', reports[1], InvalidEvidence)
             require(rc == 0 or count > 0, 'test command failed without assertion evidence')
         elif name == 'Fast Contract Test':
             count = rc

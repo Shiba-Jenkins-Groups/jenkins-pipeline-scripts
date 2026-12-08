@@ -27,56 +27,17 @@ git --version
                         echo autoReleasePipeline.getClass().name
                         echo prodDeploymentPipeline.getClass().name
                     }
+                    if (config.xmlLimits == true) {
+                        offlineSuite(config.libraryRevision, true)
+                        currentBuild.description = 'DEV XML limits contracts only'
+                        return
+                    }
                     if (config.binding105 == true) {
                         committed105Suite(config.libraryRevision)
                         currentBuild.description = 'DEV contracts for owner #105 only'
                         return
                     }
-                    stage('Load Pinned Offline Contract Suite') {
-                        ['release-gate.py', 'release-evidence.py', 'release-promotion.py',
-                         'release-finalization.py', 'release-deploy.py', 'release-candidate.py',
-                         'release-gate.test.py', 'release-control.test.py',
-                         'release-candidate.test.py', 'release-deploy.test.py',
-                         'runtime-image-verify.py', 'runtime-image-verify.test.py',
-                         'release-recovery.py', 'release-recovery.test.py',
-                         'release-rebuild.py', 'release-rebuild.test.py',
-                         'release-app-binding.py', 'release-app-binding.test.py',
-                         'release-owner-pause.test.py', 'release-app-binding-incident.py',
-                         'release-app-binding-incident.test.py',
-                         'release-owner-resume.test.py', 'release-app-binding-finalize.py',
-                         'release-app-binding-finalize.test.py',
-                         'release-app-binding-repair.test.py', 'release-binding-repair.py',
-                         'release-binding-repair.test.py', 'release-owner-library-routing.test.py'].each { name ->
-                            writeFile file: "suite/${name}", text: libraryResource("scripts/common/${name}")
-                        }
-                        writeFile file: 'reviewed-library.txt', text: config.libraryRevision + '\n'
-                    }
-                    stage('Offline Gates and Mocked Promotion Deployment') {
-                        sh '''#!/usr/bin/env bash
-set -euo pipefail
-export PYTHONDONTWRITEBYTECODE=1
-export GIT_CONFIG_GLOBAL=/dev/null
-export GIT_CONFIG_NOSYSTEM=1
-export GIT_TERMINAL_PROMPT=0
-mkdir -p reports
-for suite in release-gate release-control release-candidate release-deploy runtime-image-verify release-recovery release-rebuild release-app-binding release-owner-pause release-owner-resume release-app-binding-incident release-app-binding-finalize release-app-binding-repair release-binding-repair release-owner-library-routing; do
-  python3 "suite/${suite}.test.py" 2>&1 | tee "reports/${suite}.log"
-done
-python3 - <<'PY'
-import hashlib,json,pathlib
-root=pathlib.Path('.')
-receipt={'scope':'DEV_CONTRACT_ONLY','runtime_deployed':False,'prod_enabled':False,
-         'result':'SUCCESS','library_revision':(root/'reviewed-library.txt').read_text().strip(),
-         'executed_suites':['release-gate','release-control','release-candidate','release-deploy',
-                            'runtime-image-verify','release-recovery','release-rebuild',
-                            'release-app-binding','release-owner-pause','release-owner-resume',
-                            'release-app-binding-incident','release-app-binding-finalize','release-app-binding-repair',
-                            'release-binding-repair','release-owner-library-routing'],
-         'source_sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted((root/'suite').glob('*.py'))}}
-(root/'reports/contract-receipt.json').write_text(json.dumps(receipt,indent=2)+chr(10))
-PY
-'''
-                    }
+                    offlineSuite(config.libraryRevision, false)
                     currentBuild.description = 'DEV contracts only; no runtime deployment or PROD enablement'
                 } finally {
                     archiveArtifacts artifacts: 'reviewed-library.txt,reports/*', allowEmptyArchive: true
@@ -86,9 +47,59 @@ PY
     }
 }
 
+def offlineSuite(String revision, boolean xmlLimits) {
+    def sources = ['release-gate.py', 'release-evidence.py', 'xml_limits.py', 'release-promotion.py',
+                   'release-finalization.py', 'release-candidate.py']
+    def suites = ['release-gate', 'release-control', 'release-candidate']
+    if (xmlLimits) {
+        suites += ['release-owner-library-routing', 'release-xml-limits']
+    } else {
+        sources += ['release-deploy.py', 'runtime-image-verify.py', 'release-recovery.py',
+                    'release-rebuild.py', 'release-app-binding.py', 'release-app-binding-incident.py',
+                    'release-app-binding-finalize.py', 'release-binding-repair.py']
+        suites += ['release-deploy', 'runtime-image-verify', 'release-recovery', 'release-rebuild',
+                   'release-app-binding', 'release-owner-pause', 'release-owner-resume',
+                   'release-app-binding-incident', 'release-app-binding-finalize', 'release-app-binding-repair',
+                   'release-binding-repair', 'release-owner-library-routing']
+    }
+    stage('Load Pinned Offline Contract Suite') {
+        (sources + suites.collect { name -> "${name}.test.py".toString() }).each { name ->
+            writeFile file: "suite/${name}", text: libraryResource("scripts/common/${name}")
+        }
+        writeFile file: 'reviewed-library.txt', text: revision + '\n'
+        writeFile file: 'reviewed-suites.txt', text: suites.join('\n') + '\n'
+        writeFile file: 'reviewed-mode.txt', text: xmlLimits ? 'XML_LIMITS\n' : ''
+    }
+    stage('Offline Gates and Mocked Promotion Deployment') {
+        sh '''#!/usr/bin/env bash
+set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_TERMINAL_PROMPT=0
+mkdir -p reports
+while IFS= read -r suite; do
+  python3 "suite/${suite}.test.py" </dev/null 2>&1 | tee "reports/${suite}.log"
+done < reviewed-suites.txt
+python3 - <<'PY'
+import hashlib,json,pathlib
+root=pathlib.Path('.')
+receipt={'scope':'DEV_CONTRACT_ONLY','runtime_deployed':False,'prod_enabled':False,
+         'result':'SUCCESS','library_revision':(root/'reviewed-library.txt').read_text().strip(),
+         'executed_suites':(root/'reviewed-suites.txt').read_text().splitlines(),
+         'source_sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted((root/'suite').glob('*.py'))}}
+mode = (root/'reviewed-mode.txt').read_text().strip()
+if mode:
+    receipt['mode'] = mode
+(root/'reports/contract-receipt.json').write_text(json.dumps(receipt,indent=2)+chr(10))
+PY
+'''
+    }
+}
+
 def committed105Suite(String revision) {
     stage('Load Exact #105 Offline Contracts') {
-        ['release-gate.py', 'release-evidence.py', 'release-promotion.py', 'release-deploy.py',
+        ['release-gate.py', 'release-evidence.py', 'xml_limits.py', 'release-promotion.py', 'release-deploy.py',
          'release-binding-repair.py', 'release-app-binding.py', 'release-app-binding-incident.py',
          'release-app-binding-finalize.py', 'release-app-binding-committed.py',
          'release-app-binding-committed-native.py', 'release-app-binding-committed-job.py',

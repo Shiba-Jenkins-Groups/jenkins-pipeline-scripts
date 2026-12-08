@@ -129,7 +129,7 @@ def call(Map config = [:]) {
             def root = pwd()
             def control = "${root}/control"
             stage('Load Trusted Release Controls') {
-                ['release-gate.py', 'release-evidence.py', 'release-promotion.py', 'release-preflight.py',
+                ['release-gate.py', 'release-evidence.py', 'xml_limits.py', 'release-promotion.py', 'release-preflight.py',
                  'release-finalization.py', 'release-finalize.sh', 'error-handler.sh', 'nexus-upload.sh', 'git-tag.sh',
                  'harbor-vulnerability-report.py', 'release-askpass.sh', 'release-recovery.py', 'release-rebuild.py',
                  'scanner-db-manager.py',
