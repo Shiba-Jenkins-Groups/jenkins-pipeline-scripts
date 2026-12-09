@@ -24,7 +24,21 @@ def simulate = { boolean enabled, Map options = [:] ->
     ['agent', 'options'].each { name -> binding.setVariable(name, { Closure body -> }) }
     binding.setVariable('echo', { Object text -> })
     binding.setVariable('error', { String reason -> throw new IllegalStateException(reason) })
-    binding.setVariable('checkout', { Object value -> [GIT_BRANCH: "origin/${branch}", GIT_COMMIT: 'b' * 40] })
+    def scanWorkspace = false
+    binding.setVariable('node', { String label, Closure body ->
+        calls << "node:${label}".toString()
+        scanWorkspace = true
+        try { body() }
+        finally { scanWorkspace = false }
+    })
+    binding.setVariable('checkout', { Object value ->
+        if (scanWorkspace) {
+            assert value.changelog == false && value.poll == false
+            calls << 'checkout-scan'
+        }
+        [GIT_BRANCH: "origin/${branch}", GIT_COMMIT: (scanWorkspace && options.semgrepWrongSource ? 'c' : 'b') * 40]
+    })
+    binding.setVariable('deleteDir', { -> calls << 'clean-scan' })
     binding.setVariable('libraryResource', { String path -> 'offline resource' })
     binding.setVariable('writeFile', { Map value -> })
     binding.setVariable('archiveArtifacts', { Map value -> calls << 'archive:' + value.artifacts })
@@ -115,9 +129,16 @@ def sourceScan = scanned.calls.indexOf(semgrepCommand)
 def archiveScan = scanned.calls.indexOf(semgrepArtifacts)
 def sourceBuild = scanned.calls.findIndexOf { it.contains('/go-build.sh') }
 assert secretScan >= 0 && secretScan < sourceScan && sourceScan < archiveScan && archiveScan < sourceBuild
+assert scanned.calls.indexOf('node:ci-untrusted') < scanned.calls.indexOf('checkout-scan')
+assert scanned.calls.indexOf('checkout-scan') < sourceScan
+assert scanned.calls.indexOf('clean-scan') < sourceScan && scanned.calls.lastIndexOf('clean-scan') > archiveScan
 def scanFailure = simulate(true, [branch: 'develop', lean: true, semgrep: true, semgrepFailure: true])
 assert scanFailure.failed && scanFailure.failureReason == 'Semgrep failed'
 assert !scanFailure.calls.any { it.contains('/go-build.sh') || it == semgrepArtifacts }
+assert scanFailure.calls.count('clean-scan') == 2
+def wrongScanSource = simulate(true, [branch: 'develop', lean: true, semgrep: true, semgrepWrongSource: true])
+assert wrongScanSource.failed && wrongScanSource.failureReason == 'Semgrep checkout does not match the build source commit'
+assert !wrongScanSource.calls.any { it == semgrepCommand || it == semgrepArtifacts }
 println 'PASS: optional Semgrep stage order, archiving, and tool failure on App develop'
 
 candidate = simulate(true, [testResult: 10])

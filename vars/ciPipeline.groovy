@@ -218,8 +218,22 @@ def call(Map config = [:]) {
                         when { expression { leanDevelop && config.semgrepSourceScan == true } }
                         options { timeout(time: 10, unit: 'MINUTES') }
                         steps {
-                            sh 'bash scripts/ci/semgrep-source-scan.sh'
-                            archiveArtifacts artifacts: 'reports/semgrep/semgrep.json,reports/semgrep/semgrep.sarif,reports/semgrep/receipt.json'
+                            script {
+                                def sourceCommit = env.GIT_COMMIT
+                                node('ci-untrusted') {
+                                    deleteDir()
+                                    try {
+                                        def scanCheckout = checkout changelog: false, poll: false, scm: scm
+                                        if (!sourceCommit || scanCheckout.GIT_COMMIT != sourceCommit) {
+                                            error('Semgrep checkout does not match the build source commit')
+                                        }
+                                        sh 'bash scripts/ci/semgrep-source-scan.sh'
+                                        archiveArtifacts artifacts: 'reports/semgrep/semgrep.json,reports/semgrep/semgrep.sarif,reports/semgrep/receipt.json'
+                                    } finally {
+                                        deleteDir()
+                                    }
+                                }
+                            }
                         }
                     }
 
