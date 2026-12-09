@@ -6,7 +6,8 @@ def simulate = { boolean enabled, Map options = [:] ->
     def environment = [JOB_NAME: options.job ?: "shiba-go-ditch-api-project/${branch}".toString(), BRANCH_NAME: branch, BUILD_NUMBER: '1',
                        BUILD_URL: 'http://offline/build/1/', GIT_COMMIT: 'b' * 40, CHANGE_ID: null]
     def current = [currentResult: 'SUCCESS', durationString: 'offline']
-    def binding = new Binding([env: environment, currentBuild: current, scm: [:]])
+    def appScm = [userRemoteConfigs: [[url: 'https://offline.invalid/app', credentialsId: 'offline-app-read']]]
+    def binding = new Binding([env: environment, currentBuild: current, scm: appScm])
     ['pipeline', 'stages', 'script', 'post', 'always', 'failure', 'unstable', 'success'].each { name ->
         binding.setVariable(name, { Object argument ->
             if (argument instanceof Closure) { argument() }
@@ -34,7 +35,14 @@ def simulate = { boolean enabled, Map options = [:] ->
     binding.setVariable('checkout', { Object value ->
         if (scanWorkspace) {
             assert value.changelog == false && value.poll == false
+            assert value.scm.branches == [[name: 'b' * 40]]
+            assert value.scm.userRemoteConfigs == [[url: 'https://offline.invalid/app',
+                credentialsId: 'offline-app-read', refspec: '+' + ('b' * 40) + ':refs/remotes/origin/develop']]
+            assert value.scm.extensions == [[$class: 'CloneOption', shallow: true, depth: 1,
+                noTags: true, honorRefspec: true]]
             calls << 'checkout-scan'
+        } else {
+            assert value.is(appScm)
         }
         [GIT_BRANCH: "origin/${branch}", GIT_COMMIT: (scanWorkspace && options.semgrepWrongSource ? 'c' : 'b') * 40]
     })
@@ -118,6 +126,7 @@ assert lean.calls.any { it.contains('/go-build.sh') }
 assert lean.calls.any { it.contains('/go-test.sh') }
 assert lean.environment.DO_ARTIFACT_PUBLISH == 'false'
 assert lean.environment.DO_K3S_VERIFY == 'false'
+assert lean.environment.APP_DEVELOP_CI_TIMINGS == 'true'
 
 def semgrepCommand = 'bash scripts/ci/semgrep-source-scan.sh'
 def semgrepArtifacts = 'archive:reports/semgrep/semgrep.json,reports/semgrep/semgrep.sarif,reports/semgrep/receipt.json'
@@ -155,6 +164,7 @@ println 'PASS: 8 offline candidate/lean-develop/legacy CI flow cases (not Jenkin
 def compose = simulate(true, [compose: true, semgrep: true])
 assert !compose.failed
 assert !compose.calls.contains(semgrepCommand) && !compose.calls.contains(semgrepArtifacts)
+assert compose.environment.APP_DEVELOP_CI_TIMINGS == null
 assert compose.calls.contains('python3 .pipeline/scripts/common/runtime-image-verify.py')
 assert !compose.calls.any { it.contains('cd.sh deploy') || it.contains('smoke-test.sh') || it.contains("--stage 'Dependency Scan'") || it.contains("--stage 'Image Scan'") || it.contains("--stage 'Harbor Vulnerability Report'") }
 assert compose.environment.RELEASE_CANDIDATE_MODE == 'controlled-compose-v2'

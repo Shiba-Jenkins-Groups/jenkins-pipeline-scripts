@@ -26,25 +26,44 @@ if [[ -z "${TEST_LEVEL:-}" ]]; then
 fi
 echo "[go-test] Test level: ${TEST_LEVEL}"
 
+monotonic_ns() {
+    python3 -I -S -c 'import time; print(time.monotonic_ns())'
+}
+
+run_go_check() {
+    local metric="$1" started stopped elapsed_ms status=0
+    shift
+    if [[ "${APP_DEVELOP_CI_TIMINGS:-false}" != true ]] || ! started="$(monotonic_ns)"; then
+        "$@"
+        return
+    fi
+    "$@" || status=$?
+    if stopped="$(monotonic_ns)"; then
+        elapsed_ms=$(((stopped - started) / 1000000))
+        printf '[ci-timing] %s_seconds=%d.%03d\n' "${metric}" "$((elapsed_ms / 1000))" "$((elapsed_ms % 1000))"
+    fi
+    return "${status}"
+}
+
 # 語言中立報告契約（#2）：gotestsum 產 JUnit XML → reports/junit/（測試失敗仍寫檔）
 run_unit_test() {
     echo "[go-test] Running go vet..."
     # shellcheck disable=SC2086
-    go vet ${GO_TEST_PKGS}
+    run_go_check go_vet go vet ${GO_TEST_PKGS}
     echo "[go-test] Running unit tests (gotestsum → JUnit)..."
     mkdir -p "${WORKSPACE}/reports/junit"
     # shellcheck disable=SC2086
-    gotestsum --format testname --junitfile "${WORKSPACE}/reports/junit/go-tests.xml" -- ${GO_TEST_PKGS}
+    run_go_check go_test gotestsum --format testname --junitfile "${WORKSPACE}/reports/junit/go-tests.xml" -- ${GO_TEST_PKGS}
 }
 
 run_coverage() {
     echo "[go-test] Running go vet..."
     # shellcheck disable=SC2086
-    go vet ${GO_TEST_PKGS}
+    run_go_check go_vet go vet ${GO_TEST_PKGS}
     echo "[go-test] Running unit tests with coverage (gotestsum → JUnit)..."
     mkdir -p "${WORKSPACE}/reports/junit" "${WORKSPACE}/reports/coverage"
     # shellcheck disable=SC2086
-    gotestsum --format testname --junitfile "${WORKSPACE}/reports/junit/go-tests.xml" \
+    run_go_check go_test gotestsum --format testname --junitfile "${WORKSPACE}/reports/junit/go-tests.xml" \
         -- -coverprofile="${WORKSPACE}/coverage.out" ${GO_TEST_PKGS}
     # 覆蓋率總覽（僅輸出，不設門檻；門檻策略待專案成熟後補）
     go tool cover -func="${WORKSPACE}/coverage.out" | tail -1
