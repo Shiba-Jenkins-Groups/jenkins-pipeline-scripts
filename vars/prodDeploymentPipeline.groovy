@@ -8,6 +8,7 @@ def parseReleaseJson(String raw) {
 }
 
 // Centrally managed, restricted macOS job. Never load this from product SCM.
+// JCasC defines the owner's signed handoff parameters and concurrency policy.
 def call(Map config = [:]) {
     def product = 'shiba-go-ditch-api-project'
     def releaseFolder = 'shiba-release-automation'
@@ -17,10 +18,6 @@ def call(Map config = [:]) {
     }
     if (!(config.libraryRevision ==~ /[0-9a-f]{40}/)) { error('Pin the trusted deployment library revision') }
     if (env.JOB_NAME != "${releaseFolder}/${product}-prod-deploy") { error('Deployment job identity mismatch') }
-    properties([disableConcurrentBuilds(), parameters([
-        text(name: 'SIGNED_RELEASE_REQUEST', defaultValue: ''),
-        text(name: 'APP_BINDING_105_HISTORY', defaultValue: '', description: 'Fixed coordinator input for signed #105 handoff')
-    ])])
     // Pipeline build() uses BuildUpstreamCause while an upstream trigger uses
     // UpstreamCause. Inspect every cause so the trusted handoff cannot be
     // rejected because of subtype serialization or hidden among extra causes.

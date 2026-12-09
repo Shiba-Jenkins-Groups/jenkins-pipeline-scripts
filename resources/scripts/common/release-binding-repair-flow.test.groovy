@@ -21,7 +21,7 @@ def repairParams = [APP_BINDING_REPAIR_COORDINATOR_BUILD: '200', APP_BINDING_REP
     APP_BINDING_REPAIR_PINS: JsonOutput.toJson(pins)]
 
 def simulate = { Map options = [:] ->
-    def calls = [], credentials = [], written = [:], archives = [], declared = []
+    def calls = [], credentials = [], written = [:], archives = []
     def collected = null
     def environment = [JOB_NAME: folder + '/' + product + '-auto-release', BUILD_NUMBER: '201']
     def supplied = repairParams + (options.params ?: [:])
@@ -40,8 +40,8 @@ def simulate = { Map options = [:] ->
     ['string', 'text', 'file', 'usernamePassword'].each { name ->
         binding.setVariable(name, { Map values -> [step: name] + values })
     }
-    binding.setVariable('parameters', { List values -> declared.addAll(values); [step: 'parameters'] })
-    binding.setVariable('properties', { Object values -> calls << 'properties' })
+    binding.setVariable('parameters', { List values -> [step: 'parameters'] })
+    binding.setVariable('properties', { Object values -> throw new AssertionError('JCasC owns Job properties') })
     binding.setVariable('node', { String label, Closure body ->
         assert label == config.builderLabel
         calls << 'node'; body()
@@ -125,16 +125,12 @@ def simulate = { Map options = [:] ->
         failed = true
     }
     [calls: calls, credentials: credentials, written: written, archives: archives,
-     declared: declared, collected: collected, failed: failed]
+     collected: collected, failed: failed]
 }
 
 int tests = 0
 def accepted = simulate()
 assert !accepted.failed
-assert accepted.declared.find { it.name == 'APP_BINDING_REPAIR_COORDINATOR_BUILD' }.step == 'string'
-assert accepted.declared.find { it.name == 'APP_BINDING_REPAIR_OWNER_BUILD' }.step == 'string'
-assert accepted.declared.find { it.name == 'APP_BINDING_REPAIR_PINS' }.step == 'text'
-assert !accepted.declared.any { it.name == 'REVALIDATE_FINALIZED_IMAGE' }
 assert accepted.calls.count('routing-read') == 1 && accepted.calls.count('collect') == 1
 assert accepted.calls.count('owner-build') == 1
 assert accepted.calls.indexOf('collect') < accepted.calls.indexOf('owner-build')

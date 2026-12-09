@@ -9,6 +9,7 @@ def parseReleaseJson(String raw) {
 
 // Called only from the centrally managed product coordinator job, never from a
 // branch Jenkinsfile. Installing/enabling the job is a separate release gate.
+// JCasC defines the coordinator's parameters, upstream trigger and concurrency policy.
 def call(Map config = [:]) {
     def product = 'shiba-go-ditch-api-project'
     def releaseFolder = 'shiba-release-automation'
@@ -23,23 +24,6 @@ def call(Map config = [:]) {
     if (!(config.libraryRevision ==~ /[0-9a-f]{40}/)) { error('Pin the trusted library revision') }
     if (config.deploymentJob != "${releaseFolder}/${product}-prod-deploy") { error('Unexpected deployment job') }
     if (env.JOB_NAME != "${releaseFolder}/${product}-auto-release") { error('Coordinator job identity mismatch') }
-    properties([
-        disableConcurrentBuilds(),
-        parameters([
-            string(name: 'APP_BINDING_105_OBSERVE', defaultValue: '', description: 'Read-only #105 owner scope observation. Enter 105.'),
-            text(name: 'APP_BINDING_105_REVIEW', defaultValue: '', description: 'Exact signed #105 observation receipt for one-time binding finalization'),
-            string(name: 'APP_BINDING_REPAIR_COORDINATOR_BUILD', defaultValue: '', description: 'Authorized binding maintenance: original successful coordinator'),
-            string(name: 'APP_BINDING_REPAIR_OWNER_BUILD', defaultValue: '', description: 'Authorized binding maintenance: original successful owner'),
-            text(name: 'APP_BINDING_REPAIR_PINS', defaultValue: '', description: 'Exact raw SHA256 JSON for owner.json, registry.json, installation.json, consumer-admission.json'),
-            string(name: 'REBUILD_PROD_COMMIT', defaultValue: '', description: 'Authorized disaster rebuild: exact already-published prod commit'),
-            string(name: 'PUBLISHED_COORDINATOR_BUILD', defaultValue: '', description: 'Exact successful original publication coordinator'),
-            string(name: 'SOURCE_BUILD', defaultValue: '', description: 'Explicit recovery: completed develop build number'),
-            string(name: 'EXPECTED_COMMIT', defaultValue: '', description: 'Explicit recovery: full 40-character develop commit'),
-            string(name: 'RECOVER_COORDINATOR_BUILD', defaultValue: '', description: 'Finalized deployment recovery: exact failed coordinator'),
-            string(name: 'RECOVER_OWNER_BUILD', defaultValue: '', description: 'Finalized deployment recovery: exact failed owner build')
-        ]),
-        pipelineTriggers([upstream(upstreamProjects: "${product}/develop", threshold: 'SUCCESS')])
-    ])
     def causes = currentBuild.getBuildCauses('hudson.model.Cause$UpstreamCause')
     def requestedBuild = params.SOURCE_BUILD?.toString()?.trim() ?: ''
     def requestedCommit = params.EXPECTED_COMMIT?.toString()?.trim() ?: ''

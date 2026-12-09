@@ -38,7 +38,7 @@ def simulate = { String jobType, Map options = [:] ->
     def causes = options.containsKey('causes') ? options.causes : [isOwner ? ownerCause : userCause]
     def config = configured + (options.config ?: [:])
     def env = [JOB_NAME: isOwner ? ownerJob : coordinatorJob, BUILD_NUMBER: isOwner ? '106' : '239']
-    def events = [], files = [:], archives = [], reads = [], declared = []
+    def events = [], files = [:], archives = [], reads = []
     def build = [description: null, getBuildCauses: { String type = null ->
         type ? causes.findAll { it._class == type } : causes
     }]
@@ -50,8 +50,8 @@ def simulate = { String jobType, Map options = [:] ->
     ['string', 'text', 'file', 'usernamePassword'].each { name ->
         binding.setVariable(name, { Map values -> [step: name] + values })
     }
-    binding.setVariable('parameters', { List values -> declared.addAll(values); [step: 'parameters'] })
-    binding.setVariable('properties', { Object values -> })
+    binding.setVariable('parameters', { List values -> [step: 'parameters'] })
+    binding.setVariable('properties', { Object values -> throw new AssertionError('JCasC owns Job properties') })
     binding.setVariable('node', { String label, Closure body ->
         assert label == (isOwner ? config.nodeLabel : config.builderLabel)
         events << 'node'
@@ -152,7 +152,7 @@ def simulate = { String jobType, Map options = [:] ->
     } catch (IllegalStateException expected) {
         failed = true
     }
-    [events: events, files: files, archives: archives, reads: reads, declared: declared, failed: failed, description: build.description]
+    [events: events, files: files, archives: archives, reads: reads, failed: failed, description: build.description]
 }
 
 def tests = 0
@@ -161,8 +161,6 @@ for (mode in ['observe', 'finalize']) {
     assert !coordinator.failed && coordinator.description.endsWith('owner #106')
     assert coordinator.events.findAll { it in ['routing-check', 'collect', 'build-owner', 'verify-owner'] } ==
         ['routing-check', 'collect', 'build-owner', 'verify-owner']
-    assert coordinator.declared.find { it.name == 'APP_BINDING_105_OBSERVE' }.step == 'string'
-    assert coordinator.declared.find { it.name == 'APP_BINDING_105_REVIEW' }.step == 'text'
     assert coordinator.archives.any { it.contains('binding-105-owner-receipt.json') }
     def owner = simulate('owner', [mode: mode])
     assert !owner.failed && owner.description

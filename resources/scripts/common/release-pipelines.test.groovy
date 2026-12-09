@@ -97,6 +97,7 @@ def simulate = { String filename, Map options = [:] ->
     } catch (IllegalStateException expected) {
         failed = true
     }
+    assert !calls.contains('properties'): "${filename} must leave Job properties to JCasC"
     [calls: calls, credentialGroups: credentialGroups, failed: failed]
 }
 
