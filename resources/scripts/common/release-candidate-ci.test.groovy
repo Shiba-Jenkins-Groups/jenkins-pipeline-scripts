@@ -6,7 +6,7 @@ def simulate = { boolean enabled, Map options = [:] ->
     def environment = [JOB_NAME: options.job ?: "shiba-go-ditch-api-project/${branch}".toString(), BRANCH_NAME: branch, BUILD_NUMBER: '1',
                        BUILD_URL: 'http://offline/build/1/', GIT_COMMIT: 'b' * 40, CHANGE_ID: null]
     def current = [currentResult: 'SUCCESS', durationString: 'offline']
-    def appScm = [userRemoteConfigs: [[url: 'https://offline.invalid/app', credentialsId: 'offline-app-read']]]
+    def appScm = [:]
     def binding = new Binding([env: environment, currentBuild: current, scm: appScm])
     ['pipeline', 'stages', 'script', 'post', 'always', 'failure', 'unstable', 'success'].each { name ->
         binding.setVariable(name, { Object argument ->
@@ -35,11 +35,7 @@ def simulate = { boolean enabled, Map options = [:] ->
     binding.setVariable('checkout', { Object value ->
         if (scanWorkspace) {
             assert value.changelog == false && value.poll == false
-            assert value.scm.branches == [[name: 'b' * 40]]
-            assert value.scm.userRemoteConfigs == [[url: 'https://offline.invalid/app',
-                credentialsId: 'offline-app-read', refspec: '+' + ('b' * 40) + ':refs/remotes/origin/develop']]
-            assert value.scm.extensions == [[$class: 'CloneOption', shallow: true, depth: 1,
-                noTags: true, honorRefspec: true]]
+            assert value.scm.is(appScm)
             calls << 'checkout-scan'
         } else {
             assert value.is(appScm)

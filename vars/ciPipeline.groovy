@@ -224,27 +224,13 @@ def call(Map config = [:]) {
                         steps {
                             script {
                                 def sourceCommit = env.GIT_COMMIT
-                                if (!(sourceCommit ==~ /[0-9a-f]{40}/) || scm.userRemoteConfigs.size() != 1) {
-                                    error('Semgrep requires the exact App source commit and one SCM remote')
-                                }
-                                // Only the isolated SAST checkout is shallow. The
-                                // primary checkout retains history for Secret Scan.
-                                def scanScm = [
-                                    $class: 'GitSCM',
-                                    branches: [[name: sourceCommit]],
-                                    userRemoteConfigs: [[url: scm.userRemoteConfigs[0].url,
-                                        credentialsId: scm.userRemoteConfigs[0].credentialsId,
-                                        refspec: "+${sourceCommit}:refs/remotes/origin/develop".toString()]],
-                                    extensions: [[$class: 'CloneOption', shallow: true, depth: 1,
-                                        noTags: true, honorRefspec: true]]
-                                ]
                                 node('ci-untrusted') {
                                     deleteDir()
                                     try {
                                         long checkoutStarted = System.currentTimeMillis()
-                                        def scanCheckout = checkout changelog: false, poll: false, scm: scanScm
+                                        def scanCheckout = checkout changelog: false, poll: false, scm: scm
                                         echo "[ci-timing] git_semgrep_checkout_ms=${System.currentTimeMillis() - checkoutStarted}"
-                                        if (scanCheckout.GIT_COMMIT != sourceCommit) {
+                                        if (!sourceCommit || scanCheckout.GIT_COMMIT != sourceCommit) {
                                             error('Semgrep checkout does not match the build source commit')
                                         }
                                         sh 'bash scripts/ci/semgrep-source-scan.sh'
