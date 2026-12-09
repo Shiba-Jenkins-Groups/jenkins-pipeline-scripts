@@ -1,5 +1,7 @@
 # App 自動發布控制：LOCAL 實作，尚未啟用
 
+本頁保留早期原型的配置紀錄。現行 Shiba App 的日常 develop CI 與正式發布入口分開。發布參數、觸發器與固定 Library 以 [jenkins-config](https://github.com/Shiba-Jenkins-Groups/jenkins-config) 的 Shiba App 發布 Job 設定為準。
+
 適用 `ShibaDev2026/shiba-go-ditch-api-project`。新增入口不由 branch Jenkinsfile 呼叫，必須由中央管理的兩個 job 使用**同一個審核後的 40 位 Library commit** 載入。
 
 ## 範例配置（不可直接啟用）

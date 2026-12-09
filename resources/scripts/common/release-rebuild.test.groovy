@@ -17,15 +17,12 @@ def simulate = { String filename, Map options = [:] ->
     def credentialGroups = []
     def binding = new Binding()
     binding.setVariable('env', [JOB_NAME: releaseFolder + '/' + product + (deploy ? '-prod-deploy' : '-auto-release'), BUILD_NUMBER: '1'])
-    binding.setVariable('params', [SIGNED_RELEASE_REQUEST: '{}'] + (options.recoveryParams ?: [:]))
+    binding.setVariable('params', [SIGNED_RELEASE_REQUEST: '{}'] + (options.recoveryParams ?:
+        [RELEASE_DEVELOP_BUILD: '188', RELEASE_DEVELOP_COMMIT: 'b' * 40]))
     binding.setVariable('currentBuild', [getBuildCauses: { String type = null ->
-        if (options.recoveryParams) {
-            if (type == null) { return [[_class: options.replay ? 'org.jenkinsci.plugins.workflow.cps.replay.ReplayCause' : 'hudson.model.Cause$UserIdCause', userId: options.badUser ? 'intruder' : 'reviewer']] }
-            if (type == 'hudson.model.Cause$UserIdCause') { return [[userId: options.badUser ? 'intruder' : 'reviewer']] }
-            return []
-        }
-        def causes = [[upstreamProject: options.wrongCause ? 'untrusted' : (deploy ? releaseFolder + '/' + product + '-auto-release' : product + '/develop'), upstreamBuild: 188]]
-        options.multipleCause ? causes + [[upstreamProject: 'unexpected', upstreamBuild: 1]] : causes
+        def cause = [_class: options.replay ? 'org.jenkinsci.plugins.workflow.cps.replay.ReplayCause' :
+            'hudson.model.Cause$UserIdCause', userId: options.badUser ? 'intruder' : 'reviewer']
+        type && type != cause._class ? [] : [cause]
     }])
     binding.setVariable('error', { String message -> throw new IllegalStateException(message) })
     ['properties', 'archiveArtifacts', 'checkout', 'writeFile'].each { name ->
@@ -78,6 +75,7 @@ def simulate = { String filename, Map options = [:] ->
         [APPROVER: options.badApprover ? 'intruder' : 'reviewer', REASON: 'offline exact CVE review']
     })
     binding.setVariable('readFile', { String path ->
+        if (path.endsWith('source-status.json')) { return JsonOutput.toJson([decision: 'NEW', source_commit: 'b' * 40]) }
         if (path.endsWith('review.json')) { return JsonOutput.toJson([decision: options.review ?: 'PASS', findings: [fake: [:]]]) }
         if (path.endsWith('runtime-receipt.json')) { return JsonOutput.toJson([payload: [status: 'SUCCESS']]) }
         if (path.endsWith('promotion.json')) { return JsonOutput.toJson([payload: [merge_commit: 'b' * 40]]) }

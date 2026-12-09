@@ -68,30 +68,42 @@ def upstream(build, job, number):
 
 
 def coordinator_source(build, source_build, expected_commit, policy):
-    """Accept native promotion or the existing exact-source operator retry lane.
+    """Authenticate the original native, manual release, or manual retry trigger.
 
-    This authenticates only the original coordinator's trigger. Signed receipt,
-    native develop/PROD evidence, and owner handoff checks remain mandatory.
+    Signed receipts, native develop/PROD evidence, and the owner handoff remain
+    mandatory for recovery.
     """
+    source_fields = (
+        ('RELEASE_DEVELOP_BUILD', 'RELEASE_DEVELOP_COMMIT'),
+        ('SOURCE_BUILD', 'EXPECTED_COMMIT'),
+    )
+    allowed = {name for pair in source_fields for name in pair} | {
+        'RECOVER_COORDINATOR_BUILD', 'RECOVER_OWNER_BUILD',
+        'REBUILD_PROD_COMMIT', 'PUBLISHED_COORDINATOR_BUILD',
+        'APP_BINDING_105_OBSERVE', 'APP_BINDING_105_REVIEW',
+        'APP_BINDING_REPAIR_COORDINATOR_BUILD', 'APP_BINDING_REPAIR_OWNER_BUILD',
+        'APP_BINDING_REPAIR_PINS',
+        # Older JCasC revisions could serialize this default as well.
+        'REVALIDATE_FINALIZED_IMAGE',
+    }
+    parameters = [p for action in build.get('actions', []) for p in action.get('parameters', [])]
+    values = {}
+    for parameter in parameters:
+        name, value = parameter.get('name'), parameter.get('value')
+        require(isinstance(name, str) and name in allowed and name not in values and isinstance(value, str),
+                'invalid original recovery parameters')
+        values[name] = value
+    supplied = {name: value for name, value in values.items() if value}
+
     found = causes(build)
     if len(found) == 1 and found[0].get('_class') == 'hudson.model.Cause$UserIdCause':
         require(found[0].get('userId') in policy['approvers'], 'unauthorized original recovery operator')
-        parameters = [p for action in build.get('actions', []) for p in action.get('parameters', [])]
-        allowed = {'SOURCE_BUILD', 'EXPECTED_COMMIT', 'RECOVER_COORDINATOR_BUILD',
-                   'RECOVER_OWNER_BUILD', 'REBUILD_PROD_COMMIT', 'PUBLISHED_COORDINATOR_BUILD'}
-        values = {}
-        for parameter in parameters:
-            name, value = parameter.get('name'), parameter.get('value')
-            require(name in allowed and name not in values and isinstance(value, str),
-                    'invalid original recovery parameters')
-            values[name] = value
-        require(values.get('SOURCE_BUILD') == str(source_build)
-                and values.get('EXPECTED_COMMIT') == expected_commit
-                and all(not value for name, value in values.items()
-                        if name not in {'SOURCE_BUILD', 'EXPECTED_COMMIT'}),
+        require(any(supplied == {build_name: str(source_build), commit_name: expected_commit}
+                    for build_name, commit_name in source_fields),
                 'original recovery source mismatch')
     else:
         upstream(build, gate.PRODUCT + '/develop', source_build)
+        require(not supplied, 'original recovery source mismatch')
 
 
 def validate_bundle(root, policy, key, now):

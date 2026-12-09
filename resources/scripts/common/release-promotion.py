@@ -233,7 +233,7 @@ def promote(source, state, evidence, policy, root, receipt_key, now, approval=No
     require(not git(source, "status", "--porcelain"), "promotion workspace is dirty")
     commit = evidence["commit"]
     require(git(source, "rev-parse", "HEAD") == commit, "promotion checkout mismatch")
-    if recover and state.exists(commit):
+    if recover:
         return existing_promotion(source, state, evidence, policy, root, receipt_key, now,
                                   approval, approval_key, expected_remote)
     with state.lock():

@@ -1,9 +1,14 @@
 import groovy.json.JsonOutput
+import groovy.json.JsonSlurperClassic
 
 // Plain Groovy mocks only: sh, checkout, build, node and credentials NEVER run.
 def root = new File(args ? args[0] : '.').canonicalFile
 def product = 'shiba-go-ditch-api-project'
 def releaseFolder = 'shiba-release-automation'
+def sourceCommit = 'b' * 40
+def releaseParams = [RELEASE_DEVELOP_BUILD: '188', RELEASE_DEVELOP_COMMIT: sourceCommit]
+def userCause = [_class: 'hudson.model.Cause$UserIdCause', userId: 'reviewer']
+def upstreamCause = [_class: 'hudson.model.Cause$UpstreamCause', upstreamProject: product + '/develop', upstreamBuild: 188]
 def config = [enabled: true, approvers: ['reviewer'], jenkinsApiUrl: 'http://jenkins.invalid',
     jenkinsReadCredentials: 'read', harborCredentials: 'harbor', harborApiUrl: 'http://harbor.invalid',
     scmCredentials: 'scm', mergeCredentials: 'merge', approvalKeyCredentials: 'approval', receiptKeyCredentials: 'receipt',
@@ -13,34 +18,52 @@ def config = [enabled: true, approvers: ['reviewer'], jenkinsApiUrl: 'http://jen
 
 def simulate = { String filename, Map options = [:] ->
     boolean deploy = filename == 'prodDeploymentPipeline.groovy'
-    def calls = []
-    def credentialGroups = []
+    def calls = [], credentialGroups = [], inspectedBuilds = [], archives = [], written = [:]
+    def releaseEnv = [:]
     def binding = new Binding()
     binding.setVariable('env', [JOB_NAME: releaseFolder + '/' + product + (deploy ? '-prod-deploy' : '-auto-release'), BUILD_NUMBER: '1'])
-    binding.setVariable('params', [SIGNED_RELEASE_REQUEST: '{}'] + (options.recoveryParams ?: [:]))
+    def requested = options.containsKey('releaseParams') ? options.releaseParams :
+        (deploy || options.recoveryParams ? [:] : releaseParams)
+    binding.setVariable('params', [SIGNED_RELEASE_REQUEST: '{}'] + requested + (options.recoveryParams ?: [:]))
+    def directCause = options.replay ? [_class: 'org.jenkinsci.plugins.workflow.cps.replay.ReplayCause', userId: 'reviewer'] :
+        userCause + (options.badUser ? [userId: 'intruder'] : [:])
+    def ownerCause = [_class: 'org.jenkinsci.plugins.workflow.support.steps.build.BuildUpstreamCause',
+        upstreamProject: releaseFolder + '/' + product + '-auto-release', upstreamBuild: 188]
+    def causes = options.containsKey('causes') ? options.causes :
+        [options.wrongCause ? upstreamCause + [upstreamProject: 'untrusted'] : deploy ? ownerCause : directCause]
+    if (options.multipleCause) { causes += [upstreamCause] }
     binding.setVariable('currentBuild', [getBuildCauses: { String type = null ->
-        if (options.recoveryParams) {
-            if (type == null) { return [[_class: options.replay ? 'org.jenkinsci.plugins.workflow.cps.replay.ReplayCause' : 'hudson.model.Cause$UserIdCause', userId: options.badUser ? 'intruder' : 'reviewer']] }
-            if (type == 'hudson.model.Cause$UserIdCause') { return [[userId: options.badUser ? 'intruder' : 'reviewer']] }
-            return []
-        }
-        def causes = [[upstreamProject: options.wrongCause ? 'untrusted' : (deploy ? releaseFolder + '/' + product + '-auto-release' : product + '/develop'), upstreamBuild: 188]]
-        options.multipleCause ? causes + [[upstreamProject: 'unexpected', upstreamBuild: 1]] : causes
+        type ? causes.findAll { it._class == type } : causes
     }])
     binding.setVariable('error', { String message -> throw new IllegalStateException(message) })
     ['properties', 'archiveArtifacts', 'checkout', 'writeFile'].each { name ->
         binding.setVariable(name, { Object value ->
             calls << name
-            if (name == 'archiveArtifacts' && options.archiveFailure) { throw new IllegalStateException('archive unavailable') }
+            if (name == 'writeFile') {
+                written[value.file.toString()] = value.text
+                calls << 'write:' + value.file
+            }
+            if (name == 'archiveArtifacts') {
+                if (options.archiveFailure) { throw new IllegalStateException('archive unavailable') }
+                archives.addAll(value.artifacts.toString().tokenize(','))
+            }
         })
     }
     binding.setVariable('deleteDir', { -> calls << 'deleteDir' })
     ['disableConcurrentBuilds', 'pipelineTriggers', 'upstream', 'usernamePassword', 'file', 'text', 'string', 'parameters'].each { name ->
         binding.setVariable(name, { Object... value -> [step: name] })
     }
-    ['node', 'dir', 'withEnv', 'withCredentials', 'timeout'].each { name ->
+    ['node', 'dir', 'withCredentials', 'timeout'].each { name ->
         binding.setVariable(name, { Object value, Closure body -> body() })
     }
+    binding.setVariable('withEnv', { List entries, Closure body ->
+        def previous = releaseEnv.clone()
+        entries.each { entry ->
+            def (name, value) = entry.toString().split('=', 2)
+            releaseEnv[name] = value
+        }
+        try { body() } finally { releaseEnv = previous }
+    })
     ['usernamePassword', 'file'].each { name ->
         binding.setVariable(name, { Map value -> [step: name] + value })
     }
@@ -64,9 +87,16 @@ def simulate = { String filename, Map options = [:] ->
         if (options.preflightFailure && script.toString().contains('release-preflight.py')) {
             throw new IllegalStateException('fake invalid bound credential')
         }
+        if (script.toString().contains('release-evidence.py" inspect')) {
+            inspectedBuilds << [branch: releaseEnv.RELEASE_BRANCH, build: releaseEnv.RELEASE_BUILD]
+            if (releaseEnv.RELEASE_BRANCH == 'develop' && options.evidenceFailure) {
+                throw new IllegalStateException(options.evidenceFailure)
+            }
+        }
     })
     binding.setVariable('waitForBuild', { Map values ->
         assert values.runId == product + '/develop#188'
+        calls << 'waitForBuild'
         [result: options.upstreamResult ?: 'SUCCESS']
     })
     binding.setVariable('build', { Map values ->
@@ -84,7 +114,9 @@ def simulate = { String filename, Map options = [:] ->
         if (path.endsWith('runtime-receipt.json')) { return JsonOutput.toJson([payload: [status: 'SUCCESS']]) }
         if (path.endsWith('promotion.json')) { return JsonOutput.toJson([payload: [merge_commit: 'b' * 40]]) }
         if (path.endsWith('identity.json')) {
-            return JsonOutput.toJson([commit: options.wrongProdSha && path.contains('/prod/') ? 'c' * 40 : 'b' * 40,
+            def commit = path.contains('/develop/') && options.wrongDevelopSha ||
+                path.contains('/prod/') && options.wrongProdSha ? 'c' * 40 : sourceCommit
+            return JsonOutput.toJson([commit: commit,
                                       version: '1.0.32', digest: 'sha256:' + 'd' * 64,
                                       library_revision: config.libraryRevision])
         }
@@ -98,7 +130,8 @@ def simulate = { String filename, Map options = [:] ->
         failed = true
     }
     assert !calls.contains('properties'): "${filename} must leave Job properties to JCasC"
-    [calls: calls, credentialGroups: credentialGroups, failed: failed]
+    [calls: calls, credentialGroups: credentialGroups, inspectedBuilds: inspectedBuilds,
+     written: written, archives: archives, failed: failed]
 }
 
 int tests = 0
@@ -130,12 +163,15 @@ tests++
 def recovery = [SOURCE_BUILD: '188', EXPECTED_COMMIT: 'b' * 40]
 def recovered = simulate('autoReleasePipeline.groovy', [recoveryParams: recovery])
 assert !recovered.failed
+assert recovered.calls.count('waitForBuild') == 1
+assert !recovered.archives.contains('release-authorization.json')
 assert recovered.calls.any { it.toString().contains('release-promotion.py recover') }
 assert !recovered.calls.any { it.toString().contains('release-promotion.py promote') }
 tests++
 def deploymentRecovery = recovery + [RECOVER_COORDINATOR_BUILD: '53', RECOVER_OWNER_BUILD: '19']
 def deployedRecovery = simulate('autoReleasePipeline.groovy', [recoveryParams: deploymentRecovery])
 assert !deployedRecovery.failed
+assert !deployedRecovery.archives.contains('release-authorization.json')
 assert deployedRecovery.calls.count('build:' + releaseFolder + '/' + product + '-prod-deploy') == 1
 assert !deployedRecovery.calls.contains('build:' + product + '/prod')
 assert !deployedRecovery.calls.contains('Promote Verified Commit')
@@ -156,6 +192,7 @@ for (options in [[recoveryParams: deploymentRecovery, badUser: true], [recoveryP
 for (options in [[recoveryParams: recovery, badUser: true],
                  [recoveryParams: [SOURCE_BUILD: '188']],
                  [recoveryParams: [SOURCE_BUILD: '-1', EXPECTED_COMMIT: 'b' * 40]],
+                 [recoveryParams: recovery, upstreamResult: 'FAILURE'],
                  [recoveryParams: [SOURCE_BUILD: '188', EXPECTED_COMMIT: 'c' * 40]]]) {
     def rejected = simulate('autoReleasePipeline.groovy', options)
     assert rejected.failed
@@ -164,6 +201,16 @@ for (options in [[recoveryParams: recovery, badUser: true],
 }
 def result = simulate('autoReleasePipeline.groovy')
 assert !result.failed
+assert !result.calls.contains('waitForBuild')
+assert result.inspectedBuilds == [[branch: 'develop', build: '188'], [branch: 'prod', build: '103']]
+assert result.archives.count('release-authorization.json') == 1
+def authorization = new JsonSlurperClassic().parseText(result.written['release-authorization.json'])
+assert authorization.authorized_by == 'reviewer'
+assert authorization.source_job == product + '/develop' && authorization.source_build == 188
+assert authorization.source_commit == sourceCommit
+assert authorization.coordinator_job == releaseFolder + '/' + product + '-auto-release' && authorization.coordinator_build == '1'
+assert result.calls.indexOf('develop: Release Gate') < result.calls.indexOf('write:release-authorization.json')
+assert result.calls.indexOf('write:release-authorization.json') < result.calls.indexOf('Promote Verified Commit')
 assert result.calls.count('build:' + product + '/prod') == 1
 assert result.calls.count('build:' + releaseFolder + '/' + product + '-prod-deploy') == 1
 assert !result.calls.contains('develop: All Severity Scans')
@@ -172,18 +219,53 @@ assert result.calls.any { it.toString().contains('bind-source') }
 assert result.calls.indexOf('prod: Release Gate') < result.calls.indexOf('Finalize Revalidated PROD Candidate')
 assert result.calls.indexOf('Finalize Revalidated PROD Candidate') < result.calls.indexOf('Authorize Deployment Handoff')
 tests++
+def selected = simulate('autoReleasePipeline.groovy', [releaseParams: releaseParams + [RELEASE_DEVELOP_BUILD: '123456789']])
+assert !selected.failed && !selected.calls.contains('waitForBuild')
+assert selected.inspectedBuilds.first() == [branch: 'develop', build: '123456789']
+assert new JsonSlurperClassic().parseText(selected.written['release-authorization.json']).source_build == 123456789
+tests++
 def duplicate = simulate('autoReleasePipeline.groovy', [sourceStatus: 'FINALIZED_DUPLICATE'])
 assert !duplicate.failed
 assert !duplicate.calls.contains('Prepare Managed Release Prerequisites')
 assert !duplicate.calls.contains('Promote Verified Commit')
 assert !duplicate.calls.any { it.toString().startsWith('build:') }
 tests++
-for (options in [[disabled: true], [wrongCause: true], [upstreamResult: 'FAILURE'],
+for (options in [[disabled: true], [wrongCause: true],
                  [failStage: 'develop: Release Gate'], [review: 'BLOCKED'],
                  [review: 'NEEDS_APPROVAL', badApprover: true]]) {
     result = simulate('autoReleasePipeline.groovy', options)
     assert result.failed
     assert !result.calls.any { it.toString().contains('release-promotion.py promote') || it.toString().startsWith('build:') }
+    tests++
+}
+def timerCause = [_class: 'hudson.triggers.TimerTrigger$TimerTriggerCause']
+def rejectedCauses = [[], [upstreamCause], [timerCause], [userCause, upstreamCause],
+                      [userCause, timerCause], [userCause, userCause]]
+def invalidInputs = [[:], [RELEASE_DEVELOP_BUILD: '188'], [RELEASE_DEVELOP_COMMIT: sourceCommit],
+    releaseParams + [RELEASE_DEVELOP_BUILD: '0'], releaseParams + [RELEASE_DEVELOP_BUILD: '0188'],
+    releaseParams + [RELEASE_DEVELOP_BUILD: '1000000000'], releaseParams + [RELEASE_DEVELOP_COMMIT: 'b' * 39],
+    releaseParams + [RELEASE_DEVELOP_COMMIT: sourceCommit.toUpperCase()],
+    releaseParams + [RELEASE_DEVELOP_BUILD: ' 188'], releaseParams + [RELEASE_DEVELOP_COMMIT: sourceCommit + ' ']]
+def mixedInputs = [recovery, deploymentRecovery, [RECOVER_OWNER_BUILD: '19'],
+    [REBUILD_PROD_COMMIT: sourceCommit, PUBLISHED_COORDINATOR_BUILD: '74'],
+    [APP_BINDING_REPAIR_OWNER_BUILD: '19'], [APP_BINDING_105_OBSERVE: '105'], [REVALIDATE_FINALIZED_IMAGE: 'false']]
+for (options in rejectedCauses.collect { [causes: it] } + [[badUser: true], [replay: true]] +
+                invalidInputs.collect { [releaseParams: it] } +
+                mixedInputs.collect { [releaseParams: releaseParams, recoveryParams: it] }) {
+    def rejected = simulate('autoReleasePipeline.groovy', options)
+    assert rejected.failed && rejected.inspectedBuilds.empty && rejected.credentialGroups.empty
+    assert !rejected.calls.contains('waitForBuild') && !rejected.calls.any { it.toString().startsWith('build:') }
+    assert !rejected.written.containsKey('release-authorization.json')
+    tests++
+}
+for (options in [[evidenceFailure: 'Jenkins build is still running'], [evidenceFailure: 'Jenkins build returned FAILURE'],
+                 [evidenceFailure: 'Jenkins returned 404 for exact develop build'], [wrongDevelopSha: true],
+                 [failStage: 'develop: Release Gate']]) {
+    def rejected = simulate('autoReleasePipeline.groovy', options)
+    assert rejected.failed && rejected.inspectedBuilds == [[branch: 'develop', build: '188']]
+    assert !rejected.calls.contains('waitForBuild') && !rejected.calls.contains('Promote Verified Commit')
+    assert !rejected.written.containsKey('release-authorization.json')
+    assert !rejected.calls.any { it.toString().startsWith('build:') }
     tests++
 }
 for (options in [[prodResult: 'FAILURE'], [wrongProdSha: true], [failStage: 'prod: All Severity Scans'], [failStage: 'Finalize Revalidated PROD Candidate']]) {

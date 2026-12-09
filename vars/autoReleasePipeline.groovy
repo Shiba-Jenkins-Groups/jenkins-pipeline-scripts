@@ -9,11 +9,11 @@ def parseReleaseJson(String raw) {
 
 // Called only from the centrally managed product coordinator job, never from a
 // branch Jenkinsfile. Installing/enabling the job is a separate release gate.
-// JCasC defines the coordinator's parameters, upstream trigger and concurrency policy.
+// JCasC defines the coordinator's manual parameters and concurrency policy.
 def call(Map config = [:]) {
     def product = 'shiba-go-ditch-api-project'
     def releaseFolder = 'shiba-release-automation'
-    if (config.enabled != true) { error('Automatic release is not enabled') }
+    if (config.enabled != true) { error('App release is not enabled') }
     ['jenkinsApiUrl', 'jenkinsReadCredentials', 'harborCredentials', 'harborApiUrl',
      'scmCredentials', 'mergeCredentials', 'approvalKeyCredentials', 'receiptKeyCredentials',
      'stateDirectory', 'builderLabel', 'deploymentJob', 'deploymentNodeLabel', 'libraryRevision',
@@ -24,7 +24,13 @@ def call(Map config = [:]) {
     if (!(config.libraryRevision ==~ /[0-9a-f]{40}/)) { error('Pin the trusted library revision') }
     if (config.deploymentJob != "${releaseFolder}/${product}-prod-deploy") { error('Unexpected deployment job') }
     if (env.JOB_NAME != "${releaseFolder}/${product}-auto-release") { error('Coordinator job identity mismatch') }
-    def causes = currentBuild.getBuildCauses('hudson.model.Cause$UpstreamCause')
+    def allCauses = currentBuild.getBuildCauses()
+    def authorizedUser = allCauses.size() == 1 &&
+        allCauses[0]._class == 'hudson.model.Cause$UserIdCause' &&
+        config.approvers.contains(allCauses[0].userId) ? allCauses[0].userId.toString() : ''
+    def releaseBuild = params.RELEASE_DEVELOP_BUILD?.toString() ?: ''
+    def releaseCommit = params.RELEASE_DEVELOP_COMMIT?.toString() ?: ''
+    def normalRelease = releaseBuild || releaseCommit
     def requestedBuild = params.SOURCE_BUILD?.toString()?.trim() ?: ''
     def requestedCommit = params.EXPECTED_COMMIT?.toString()?.trim() ?: ''
     def recoverCoordinator = params.RECOVER_COORDINATOR_BUILD?.toString()?.trim() ?: ''
@@ -48,8 +54,15 @@ def call(Map config = [:]) {
     def committed105 = observe105 || review105
     def committed105Author = ''
     def repairAuthor = ''
-    if (committed105) {
-        def allCauses = currentBuild.getBuildCauses()
+    if (normalRelease) {
+        if (committed105 || bindingRepair || rebuilding || requestedBuild || requestedCommit || deploymentRecovery) {
+            error('Normal release and incident recovery parameters cannot be combined')
+        }
+        if (!authorizedUser || !(releaseBuild ==~ /[1-9][0-9]{0,8}/) || !(releaseCommit ==~ /[0-9a-f]{40}/)) {
+            error('Normal release requires one authorized user, exact develop build and full commit')
+        }
+        sourceBuild = releaseBuild as Integer
+    } else if (committed105) {
         if (config.binding105Enabled != true || !(config.binding105DriverSha256 ==~ /[0-9a-f]{64}/) ||
             !(config.binding105Approver instanceof String) || !config.binding105Approver.trim() ||
             config.binding105Approver != config.binding105Approver.trim() || !config.approvers.contains(config.binding105Approver) ||
@@ -61,7 +74,6 @@ def call(Map config = [:]) {
         }
         committed105Author = allCauses[0].userId.toString()
     } else if (bindingRepair) {
-        def allCauses = currentBuild.getBuildCauses()
         if (!(repairCoordinator ==~ /[1-9][0-9]{0,8}/) || !(repairOwner ==~ /[1-9][0-9]{0,8}/) ||
             !repairPins || repairPins.size() > 4096 || rebuilding || requestedBuild || requestedCommit ||
             deploymentRecovery || allCauses.size() != 1 ||
@@ -70,7 +82,6 @@ def call(Map config = [:]) {
         }
         repairAuthor = allCauses[0].userId.toString()
     } else if (rebuilding) {
-        def allCauses = currentBuild.getBuildCauses()
         if (!(rebuildCommit ==~ /[0-9a-f]{40}/) || !(publishedBuild ==~ /[1-9][0-9]{0,8}/) ||
             requestedBuild || requestedCommit || deploymentRecovery || allCauses.size() != 1 ||
             allCauses[0]._class != 'hudson.model.Cause$UserIdCause' || !config.approvers.contains(allCauses[0].userId) ||
@@ -78,33 +89,21 @@ def call(Map config = [:]) {
             error('Published PROD rebuild requires one authorized user, exact publication and fixed restored Docker engine')
         }
         rebuildAuthor = allCauses[0].userId.toString()
-    } else {
+    } else if (requestedBuild || requestedCommit || deploymentRecovery) {
+        if (!authorizedUser || !(requestedBuild ==~ /[1-9][0-9]{0,8}/) || !(requestedCommit ==~ /[0-9a-f]{40}/)) {
+            error('Recovery requires one authorized user, exact develop build and full commit')
+        }
         if (deploymentRecovery) {
-            def allCauses = currentBuild.getBuildCauses()
-            if (!(recoverCoordinator ==~ /[1-9][0-9]{0,8}/) || !(recoverOwner ==~ /[1-9][0-9]{0,8}/) ||
-                !requestedBuild || !requestedCommit || allCauses.size() != 1 ||
-                allCauses[0]._class != 'hudson.model.Cause$UserIdCause' || !config.approvers.contains(allCauses[0].userId)) {
+            if (!(recoverCoordinator ==~ /[1-9][0-9]{0,8}/) || !(recoverOwner ==~ /[1-9][0-9]{0,8}/)) {
                 error('Deployment recovery requires a unique authorized user and four exact recovery fields')
             }
-            recoveryApprover = allCauses[0].userId.toString()
+            recoveryApprover = authorizedUser
         }
-        if (requestedBuild || requestedCommit) {
-            def users = currentBuild.getBuildCauses('hudson.model.Cause$UserIdCause')
-            if (causes || users.size() != 1 || !config.approvers.contains(users[0].userId) ||
-                !(requestedBuild ==~ /[1-9][0-9]{0,8}/) || !(requestedCommit ==~ /[0-9a-f]{40}/)) {
-                error('Recovery requires an authorized user, exact develop build and full commit')
-            }
-            sourceBuild = requestedBuild as Integer
-        } else {
-            if (causes.size() != 1 || causes[0].upstreamProject != "${product}/develop") {
-                error('A unique completed develop upstream cause is required')
-            }
-            sourceBuild = causes[0].upstreamBuild as Integer
-        }
-        // Pipeline Build Step waits through upstream post actions and retains the
-        // exact queue/run relationship across controller restarts.
+        sourceBuild = requestedBuild as Integer
         def upstreamRun = waitForBuild(runId: "${product}/develop#${sourceBuild}", propagate: false)
         if (upstreamRun.result != 'SUCCESS') { error('Develop build must complete with SUCCESS before promotion') }
+    } else {
+        error('Select a completed develop build and its full commit to authorize a normal release')
     }
 
     node(config.builderLabel.toString()) {
@@ -469,8 +468,13 @@ python3 control/release-rebuild.py handoff --root published --source prod/source
                 return
             }
 
-            verifyPhase('develop', sourceBuild, requestedCommit ?: null)
-            if (!requestedBuild) {
+            verifyPhase('develop', sourceBuild, normalRelease ? releaseCommit : requestedCommit)
+            if (normalRelease) {
+                writeFile file: 'release-authorization.json', text: JsonOutput.toJson([
+                    authorized_by: authorizedUser, source_job: "${product}/develop", source_build: sourceBuild,
+                    source_commit: releaseCommit, coordinator_job: env.JOB_NAME, coordinator_build: env.BUILD_NUMBER
+                ])
+                archiveArtifacts artifacts: 'release-authorization.json', allowEmptyArchive: false
                 stage('Deduplicate Release Source') {
                     withCredentials([
                         usernamePassword(credentialsId: config.mergeCredentials,
@@ -497,7 +501,7 @@ python3 control/release-promotion.py status --source develop/source --state-dire
                 archiveArtifacts artifacts: 'scanner-db-receipt.json', allowEmptyArchive: false
             }
             stage('Promote Verified Commit') {
-                def promotionCommand = requestedBuild ? 'recover' : 'promote'
+                def promotionCommand = normalRelease ? 'promote' : 'recover'
                 withCredentials([
                     usernamePassword(credentialsId: config.mergeCredentials,
                         usernameVariable: 'RELEASE_GIT_USER', passwordVariable: 'RELEASE_GIT_PASSWORD'),

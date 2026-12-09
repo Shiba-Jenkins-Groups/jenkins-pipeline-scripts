@@ -222,16 +222,30 @@ class RecoveryBundle(unittest.TestCase):
         self.assertTrue(all(call.args[1].startswith('/') for call in get_call.call_args_list))
         return value
 
-    def operator_coordinator(self):
+    @staticmethod
+    def coordinator_parameter_defaults():
+        names = (
+            'RELEASE_DEVELOP_BUILD', 'RELEASE_DEVELOP_COMMIT', 'SOURCE_BUILD', 'EXPECTED_COMMIT',
+            'RECOVER_COORDINATOR_BUILD', 'RECOVER_OWNER_BUILD', 'REBUILD_PROD_COMMIT',
+            'PUBLISHED_COORDINATOR_BUILD', 'APP_BINDING_105_OBSERVE', 'APP_BINDING_105_REVIEW',
+            'APP_BINDING_REPAIR_COORDINATOR_BUILD', 'APP_BINDING_REPAIR_OWNER_BUILD',
+            'APP_BINDING_REPAIR_PINS', 'REVALIDATE_FINALIZED_IMAGE',
+        )
+        return dict.fromkeys(names, '')
+
+    def operator_coordinator(self, *, normal=False, defaults=False):
+        build_param, commit_param = (('RELEASE_DEVELOP_BUILD', 'RELEASE_DEVELOP_COMMIT') if normal
+                                     else ('SOURCE_BUILD', 'EXPECTED_COMMIT'))
+        values = self.coordinator_parameter_defaults() if defaults else {}
+        values.update({build_param: str(self.source_build), commit_param: self.source_commit})
         return {'number': self.coordinator_build, 'building': False, 'result': 'FAILURE',
                 'actions': [{'causes': [{'_class': 'hudson.model.Cause$UserIdCause',
                                          'userId': 'test-approver'}]},
-                            {'parameters': [{'name': 'SOURCE_BUILD', 'value': str(self.source_build)},
-                                            {'name': 'EXPECTED_COMMIT', 'value': self.source_commit}]}]}
+                            {'parameters': [{'name': name, 'value': value} for name, value in values.items()]}]}
 
-    def test_collect_operator_retry_still_verifies_signed_bundle(self):
+    def assert_operator_requires_signed_bundle(self, *, normal):
         cp = recovery.prefix(recovery.COORDINATOR, self.coordinator_build)
-        self.archive[cp + 'api/json'] = gate.canonical(self.operator_coordinator())
+        self.archive[cp + 'api/json'] = gate.canonical(self.operator_coordinator(normal=normal, defaults=True))
         self.assertEqual(self.collect()['commit'], self.merge)
         forged = copy.deepcopy(self.promotion)
         forged['payload']['source_commit'] = '0' * 40
@@ -240,25 +254,51 @@ class RecoveryBundle(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'signature'):
             self.collect()
 
-    def test_operator_retry_rejects_wrong_identity_or_source(self):
-        for kind in ['operator', 'build', 'commit', 'missing', 'duplicate', 'unknown',
-                     'recursive', 'rebuild', 'replay', 'mixed', 'numeric']:
-            with self.subTest(kind=kind):
-                build = self.operator_coordinator()
-                cause, params = build['actions'][0]['causes'][0], build['actions'][1]['parameters']
-                if kind == 'operator': cause['userId'] = 'not-an-approver'
-                elif kind == 'build': params[0]['value'] = str(self.source_build + 1)
-                elif kind == 'commit': params[1]['value'] = '0' * 40
-                elif kind == 'missing': params.pop()
-                elif kind == 'duplicate': params.append(dict(params[0]))
-                elif kind == 'unknown': params.append({'name': 'BYPASS', 'value': ''})
-                elif kind == 'recursive': params.append({'name': 'RECOVER_OWNER_BUILD', 'value': '1'})
-                elif kind == 'rebuild': params.append({'name': 'REBUILD_PROD_COMMIT', 'value': self.merge})
-                elif kind == 'replay': cause['_class'] = 'org.jenkinsci.plugins.workflow.cps.replay.ReplayCause'
-                elif kind == 'mixed': build['actions'][0]['causes'].append(dict(cause))
-                elif kind == 'numeric': params[0]['value'] = self.source_build
-                with self.assertRaises(ValueError):
-                    recovery.coordinator_source(build, self.source_build, self.source_commit, self.policy)
+    def test_collect_operator_retry_still_verifies_signed_bundle(self):
+        self.assert_operator_requires_signed_bundle(normal=False)
+
+    def test_collect_normal_manual_release_still_verifies_signed_bundle(self):
+        self.assert_operator_requires_signed_bundle(normal=True)
+
+    def test_manual_coordinator_rejects_wrong_identity_or_source(self):
+        cases = ['operator', 'build', 'commit', 'missing', 'duplicate', 'unknown', 'recursive', 'rebuild',
+                 'repair', 'revalidate', 'replay', 'mixed', 'numeric', 'other_mode', 'cross_pair']
+        for normal in (False, True):
+            for kind in cases:
+                with self.subTest(normal=normal, kind=kind):
+                    build = self.operator_coordinator(normal=normal)
+                    cause, params = build['actions'][0]['causes'][0], build['actions'][1]['parameters']
+                    other_params = self.operator_coordinator(normal=not normal)['actions'][1]['parameters']
+                    if kind == 'operator': cause['userId'] = 'not-an-approver'
+                    elif kind == 'build': params[0]['value'] = str(self.source_build + 1)
+                    elif kind == 'commit': params[1]['value'] = '0' * 40
+                    elif kind == 'missing': params.pop()
+                    elif kind == 'duplicate': build['actions'].append({'parameters': [dict(params[0])]})
+                    elif kind == 'unknown': params.append({'name': 'BYPASS', 'value': ''})
+                    elif kind == 'recursive': params.append({'name': 'RECOVER_OWNER_BUILD', 'value': '1'})
+                    elif kind == 'rebuild': params.append({'name': 'REBUILD_PROD_COMMIT', 'value': self.merge})
+                    elif kind == 'repair': params.append({'name': 'APP_BINDING_REPAIR_PINS', 'value': '{}'})
+                    elif kind == 'revalidate': params.append({'name': 'REVALIDATE_FINALIZED_IMAGE', 'value': 'true'})
+                    elif kind == 'replay': cause['_class'] = 'org.jenkinsci.plugins.workflow.cps.replay.ReplayCause'
+                    elif kind == 'mixed':
+                        build['actions'][0]['causes'].extend(
+                            self.build(self.coordinator_build, gate.PRODUCT + '/develop', self.source_build)
+                            ['actions'][0]['causes'])
+                    elif kind == 'numeric': params[0]['value'] = self.source_build
+                    elif kind == 'other_mode': params.extend(other_params)
+                    elif kind == 'cross_pair': params[1] = other_params[1]
+                    with self.assertRaises(ValueError):
+                        recovery.coordinator_source(build, self.source_build, self.source_commit, self.policy)
+
+    def test_native_coordinator_accepts_defaults_but_rejects_operator_arguments(self):
+        build = self.build(self.coordinator_build, gate.PRODUCT + '/develop', self.source_build)
+        values = self.coordinator_parameter_defaults()
+        parameters = {'parameters': [{'name': name, 'value': value} for name, value in values.items()]}
+        build['actions'].append(parameters)
+        recovery.coordinator_source(build, self.source_build, self.source_commit, self.policy)
+        parameters['parameters'][0]['value'] = str(self.source_build)
+        with self.assertRaisesRegex(ValueError, 'source mismatch'):
+            recovery.coordinator_source(build, self.source_build, self.source_commit, self.policy)
 
     def live(self, *, git_override=None, image_override=None, published=None, heads=None):
         evidence = self.evidences['prod']

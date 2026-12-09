@@ -387,6 +387,13 @@ class Controls(unittest.TestCase):
         receipt = self.promote(source, remote, state)
         self.assertIsNone(promotion.verify(receipt, self.key)['develop_image_digest'])
 
+    def test_recovery_cannot_create_a_new_release_claim(self):
+        _cmd, source, remote, old, state = self.setup_git()
+        with self.assertRaisesRegex(ValueError, 'no existing release claim'):
+            self.recover(source, remote, state)
+        self.assertFalse(state.exists(self.evidence['commit']))
+        self.assertEqual(promotion.heads(source)[1], old)
+
     def test_recovery_reuses_signed_merged_receipt_without_another_push(self):
         cmd, source, remote, old, state = self.setup_git()
         receipt = self.promote(source, remote, state)
