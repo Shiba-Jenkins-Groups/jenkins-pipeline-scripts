@@ -140,6 +140,55 @@ class Controls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unexpectedly executed'):
             adapter.completed_build(built, workflow, None, 'develop', 188, lean=True)
 
+    def test_lean_develop_semgrep_is_optional_and_preserves_original_stage_evidence(self):
+        built, workflow = self.lean_inputs()
+        baseline = adapter.completed_build(built, workflow, None, 'develop', 188, lean=True)
+        stage_name = 'Semgrep SAST'
+        insert_at = adapter.LEAN_STAGES.index('Secret Scan') + 1
+        workflow['stages'].insert(insert_at, {'name': stage_name, 'status': 'SUCCESS'})
+        evidence = adapter.completed_build(built, workflow, None, 'develop', 188, lean=True)
+        expected = baseline['stages'][:]
+        expected.insert(insert_at, {'name': stage_name, 'result': 'SUCCESS'})
+        self.assertEqual(evidence['stages'], expected)
+        self.assertEqual(evidence['reports'], [])
+        workflow['stages'] = [stage for stage in workflow['stages'] if stage['name'] != 'Test']
+        with self.assertRaisesRegex(ValueError, 'required CI stage missing'):
+            adapter.completed_build(built, workflow, None, 'develop', 188, lean=True)
+
+    def test_lean_develop_semgrep_must_be_successful_and_unique(self):
+        built, workflow = self.lean_inputs()
+        for status in ('NOT_EXECUTED', 'FAILED', 'UNSTABLE', 'ABORTED'):
+            candidate = copy.deepcopy(workflow)
+            candidate['stages'].append({'name': 'Semgrep SAST', 'status': status})
+            with self.subTest(status=status), self.assertRaisesRegex(ValueError, 'non-success lean Semgrep SAST'):
+                adapter.completed_build(built, candidate, None, 'develop', 188, lean=True)
+        workflow['stages'].extend([{'name': 'Semgrep SAST', 'status': 'SUCCESS'}] * 2)
+        with self.assertRaisesRegex(ValueError, 'duplicate CI stage'):
+            adapter.completed_build(built, workflow, None, 'develop', 188, lean=True)
+
+    def test_legacy_develop_omits_skipped_semgrep_and_rejects_execution(self):
+        built, workflow, image = self.build_inputs()
+        baseline = adapter.completed_build(built, workflow, image, 'develop', 188)
+        semgrep_stage = {'name': 'Semgrep SAST', 'status': 'NOT_EXECUTED'}
+        workflow['stages'].append(semgrep_stage)
+        self.assertEqual(adapter.completed_build(built, workflow, image, 'develop', 188), baseline)
+        for status in ('SUCCESS', 'FAILED'):
+            semgrep_stage['status'] = status
+            with self.subTest(status=status), self.assertRaisesRegex(ValueError, 'must be skipped outside lean develop'):
+                adapter.completed_build(built, workflow, image, 'develop', 188)
+
+    def test_release_gate_confines_semgrep_evidence_to_lean_develop(self):
+        self.evidence['stages'].append({'name': 'Semgrep SAST', 'result': 'SUCCESS'})
+        with self.assertRaisesRegex(ValueError, 'unexpected Semgrep SAST stage outside lean develop'):
+            promotion.gate.evaluate(self.evidence, self.policy, self.root, self.now)
+        self.policy['develop_mode'] = 'lean-success-v1'
+        self.evidence.update(mode='lean-develop-success-v1', reports=[])
+        self.evidence.pop('image_digest')
+        self.assertEqual(promotion.gate.evaluate(self.evidence, self.policy, self.root, self.now)['decision'], 'PASS')
+        self.evidence['stages'][-1]['result'] = 'UNSTABLE'
+        with self.assertRaisesRegex(ValueError, 'non-success stage'):
+            promotion.gate.evaluate(self.evidence, self.policy, self.root, self.now)
+
     def test_lean_source_binding_uses_exact_clean_checkout_version(self):
         built, workflow = self.lean_inputs()
         identity = adapter.completed_build(built, workflow, None, 'develop', 188, lean=True)
@@ -177,7 +226,13 @@ class Controls(unittest.TestCase):
         data = adapter.key_values(image)
         release = (f"GIT_COMMIT={'b' * 40}\nRELEASE_TAG=v1.0.32\nIMAGE_REF={data['IMAGE_REF']}\n"
                    f"IMAGE_DIGEST={data['IMAGE_DIGEST']}\nNEXUS_ARTIFACT_URL=http://nexus.invalid/artifact\n")
-        self.assertEqual(adapter.completed_build(built, workflow, image, "prod", 188, release)["gate"], "deployment")
+        evidence = adapter.completed_build(built, workflow, image, "prod", 188, release)
+        self.assertEqual(evidence["gate"], "deployment")
+        workflow['stages'].append({'name': 'Semgrep SAST', 'status': 'NOT_EXECUTED'})
+        self.assertEqual(adapter.completed_build(built, workflow, image, 'prod', 188, release), evidence)
+        workflow['stages'].append({'name': 'Semgrep SAST', 'status': 'NOT_EXECUTED'})
+        with self.assertRaisesRegex(ValueError, 'duplicate CI stage'):
+            adapter.completed_build(built, workflow, image, 'prod', 188, release)
 
     def test_duplicate_image_metadata_blocks(self):
         with self.assertRaises(ValueError):

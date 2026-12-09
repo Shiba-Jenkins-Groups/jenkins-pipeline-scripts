@@ -123,8 +123,11 @@ class CandidateTests(unittest.TestCase):
                     [{'name': n, 'status': 'NOT_EXECUTED'} for n in skipped]}
         image = f"APP_NAME={gate.PRODUCT}\nBRANCH=prod\nBUILD_NUMBER=1\nAPP_VERSION=1.0.32\nIMAGE_REF={self.evidence['image_ref']}\nIMAGE_DIGEST={self.fixture.digest}\n"
         manifest = dict(self.evidence, schema_version=1, product=gate.PRODUCT)
-        self.assertEqual(adapter.completed_build(built, workflow, image, 'prod', 1, candidate=manifest)['mode'], 'controlled-compose-v2')
-        for name in skipped[:-1]:
+        evidence = adapter.completed_build(built, workflow, image, 'prod', 1, candidate=manifest)
+        self.assertEqual(evidence['mode'], 'controlled-compose-v2')
+        workflow['stages'].append({'name': 'Semgrep SAST', 'status': 'NOT_EXECUTED'})
+        self.assertEqual(adapter.completed_build(built, workflow, image, 'prod', 1, candidate=manifest), evidence)
+        for name in skipped[:-1] + ['Semgrep SAST']:
             wrong = copy.deepcopy(workflow)
             next(s for s in wrong['stages'] if s['name'] == name)['status'] = 'SUCCESS'
             with self.subTest(name=name), self.assertRaises(ValueError):

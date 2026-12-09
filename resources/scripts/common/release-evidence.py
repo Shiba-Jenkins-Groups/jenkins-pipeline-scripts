@@ -91,7 +91,17 @@ def completed_build(build, workflow, image_text, branch, number, release_text=No
     compose_skipped = {'Dependency Scan', 'Image Scan', 'Harbor Vulnerability Report',
                        'Smoke Test', 'Deployment Verification — k3s'}
     stages = []
+    semgrep_seen = False
     for stage in workflow.get("stages", []):
+        if stage['name'] == gate.SEMGREP_SAST_STAGE:
+            require(not semgrep_seen, 'duplicate CI stage: Semgrep SAST')
+            semgrep_seen = True
+            if lean:
+                require(stage['status'] == 'SUCCESS', 'non-success lean Semgrep SAST stage')
+                stages.append({"name": stage["name"], "result": stage["status"]})
+            else:
+                require(stage['status'] == 'NOT_EXECUTED', 'Semgrep SAST must be skipped outside lean develop')
+            continue
         if not lean and (compose and stage['name'] in compose_skipped or not compose and stage['name'] == 'Runtime Image Verification'):
             require(stage['status'] == 'NOT_EXECUTED', 'unexpected verification/scan lane execution')
             continue

@@ -23,6 +23,7 @@ xml_spec.loader.exec_module(xml_limits)
 
 
 PRODUCT = "shiba-go-ditch-api-project"
+SEMGREP_SAST_STAGE = "Semgrep SAST"
 SEVERITIES = {"UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"}
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -343,6 +344,7 @@ def evaluate(evidence, policy, root, now, approval=None, approval_key=None):
     require(isinstance(stages, list) and stages, "missing stages")
     names = [stage["name"] for stage in stages]
     require(len(set(names)) == len(names), "duplicate stages")
+    require(lean or SEMGREP_SAST_STAGE not in names, "unexpected Semgrep SAST stage outside lean develop")
     require(set(required).issubset(names), "missing required stage")
     require(all(stage['result'] == 'SUCCESS' or candidate and stage['name'] in WAIVABLE_STAGES and stage['result'] == 'UNSTABLE'
                 for stage in stages), 'non-success stage')
