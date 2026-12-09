@@ -6,6 +6,8 @@ def root = new File(args ? args[0] : '.').canonicalFile
 def product = 'shiba-go-ditch-api-project'
 def releaseFolder = 'shiba-release-automation'
 def sourceCommit = 'b' * 40
+def reportDirectory = 'reports/release-summary'
+def reportArtifact = reportDirectory + '/index.html'
 def releaseParams = [RELEASE_DEVELOP_BUILD: '188', RELEASE_DEVELOP_COMMIT: sourceCommit]
 def userCause = [_class: 'hudson.model.Cause$UserIdCause', userId: 'reviewer']
 def upstreamCause = [_class: 'hudson.model.Cause$UpstreamCause', upstreamProject: product + '/develop', upstreamBuild: 188]
@@ -19,9 +21,13 @@ def config = [enabled: true, approvers: ['reviewer'], jenkinsApiUrl: 'http://jen
 def simulate = { String filename, Map options = [:] ->
     boolean deploy = filename == 'prodDeploymentPipeline.groovy'
     def calls = [], credentialGroups = [], inspectedBuilds = [], archives = [], written = [:]
+    def summaryDownloads = [], summaryCommands = [], summaryErrors = [], htmlTargets = []
     def releaseEnv = [:]
+    def activeCredentials = []
     def binding = new Binding()
-    binding.setVariable('env', [JOB_NAME: releaseFolder + '/' + product + (deploy ? '-prod-deploy' : '-auto-release'), BUILD_NUMBER: '1'])
+    def jobName = releaseFolder + '/' + product + (deploy ? '-prod-deploy' : '-auto-release')
+    binding.setVariable('env', [JOB_NAME: jobName, BUILD_NUMBER: '1',
+        BUILD_URL: 'http://jenkins.invalid/job/' + jobName.replace('/', '/job/') + '/1/'])
     def requested = options.containsKey('releaseParams') ? options.releaseParams :
         (deploy || options.recoveryParams ? [:] : releaseParams)
     binding.setVariable('params', [SIGNED_RELEASE_REQUEST: '{}'] + requested + (options.recoveryParams ?: [:]))
@@ -32,9 +38,10 @@ def simulate = { String filename, Map options = [:] ->
     def causes = options.containsKey('causes') ? options.causes :
         [options.wrongCause ? upstreamCause + [upstreamProject: 'untrusted'] : deploy ? ownerCause : directCause]
     if (options.multipleCause) { causes += [upstreamCause] }
-    binding.setVariable('currentBuild', [getBuildCauses: { String type = null ->
+    def buildState = [result: 'SUCCESS', getBuildCauses: { String type = null ->
         type ? causes.findAll { it._class == type } : causes
-    }])
+    }]
+    binding.setVariable('currentBuild', buildState)
     binding.setVariable('error', { String message -> throw new IllegalStateException(message) })
     ['properties', 'archiveArtifacts', 'checkout', 'writeFile'].each { name ->
         binding.setVariable(name, { Object value ->
@@ -45,10 +52,25 @@ def simulate = { String filename, Map options = [:] ->
             }
             if (name == 'archiveArtifacts') {
                 if (options.archiveFailure) { throw new IllegalStateException('archive unavailable') }
-                archives.addAll(value.artifacts.toString().tokenize(','))
+                def paths = value.artifacts.toString().tokenize(',')
+                if (paths.contains(reportArtifact)) {
+                    assert value.allowEmptyArchive == false
+                    if (options.summaryArchiveFailure) { throw new IllegalStateException('summary archive unavailable') }
+                    calls << 'archive:' + reportArtifact
+                }
+                archives.addAll(paths)
             }
         })
     }
+    binding.setVariable('catchError', { Map settings, Closure body ->
+        assert settings.buildResult == 'SUCCESS' && settings.stageResult == 'UNSTABLE' && settings.catchInterruptions == false
+        try { body() } catch (IllegalStateException failure) { summaryErrors << failure.message }
+    })
+    binding.setVariable('publishHTML', { Map values ->
+        calls << 'publishHTML'
+        htmlTargets << values.target
+        if (options.publishFailure) { throw new IllegalStateException('HTML publisher unavailable') }
+    })
     binding.setVariable('deleteDir', { -> calls << 'deleteDir' })
     ['disableConcurrentBuilds', 'pipelineTriggers', 'upstream', 'usernamePassword', 'file', 'text', 'string', 'parameters'].each { name ->
         binding.setVariable(name, { Object... value -> [step: name] })
@@ -73,25 +95,41 @@ def simulate = { String filename, Map options = [:] ->
         if (options.missingCredential && ids.contains(options.missingCredential)) {
             throw new IllegalStateException('fake missing credential')
         }
-        body()
+        def previous = activeCredentials
+        activeCredentials = activeCredentials + ids
+        try { body() } finally { activeCredentials = previous }
     })
     binding.setVariable('stage', { String name, Closure body ->
         calls << name
         if (name == options.failStage) { throw new IllegalStateException('fake failed stage') }
-        body()
+        try {
+            body()
+        } catch (IllegalStateException failure) {
+            calls << 'failed-stage:' + name
+            throw failure
+        }
     })
     binding.setVariable('pwd', { -> '/fake/workspace' })
     binding.setVariable('libraryResource', { String name -> '# fake trusted resource' })
     binding.setVariable('sh', { Object script ->
-        calls << script.toString()
-        if (options.preflightFailure && script.toString().contains('release-preflight.py')) {
+        def command = script instanceof Map ? script.script.toString() : script.toString()
+        calls << command
+        if (options.preflightFailure && command.contains('release-preflight.py')) {
             throw new IllegalStateException('fake invalid bound credential')
         }
-        if (script.toString().contains('release-evidence.py" inspect')) {
+        if (command.contains('release-evidence.py" inspect')) {
             inspectedBuilds << [branch: releaseEnv.RELEASE_BRANCH, build: releaseEnv.RELEASE_BUILD]
             if (releaseEnv.RELEASE_BRANCH == 'develop' && options.evidenceFailure) {
                 throw new IllegalStateException(options.evidenceFailure)
             }
+        }
+        if (command.contains('release-summary.py')) {
+            summaryCommands << [command: command, environment: releaseEnv.clone(), credentials: activeCredentials]
+            if (options.summaryInterrupted) { throw new InterruptedException('release summary interrupted') }
+            if (options.renderFailure) { throw new IllegalStateException('release summary rendering failed') }
+        }
+        if (command.contains('SUMMARY_OWNER_BUILD') && command.contains('semgrep') && command.contains('runtime-receipt.json')) {
+            summaryDownloads << [command: command, environment: releaseEnv.clone(), credentials: activeCredentials]
         }
     })
     binding.setVariable('waitForBuild', { Map values ->
@@ -101,6 +139,10 @@ def simulate = { String filename, Map options = [:] ->
     })
     binding.setVariable('build', { Map values ->
         calls << 'build:' + values.job
+        if (values.job == config.deploymentJob) {
+            if (options.ownerStartFailure) { throw new IllegalStateException('Owner build could not start') }
+            return [number: 207, result: options.ownerResult ?: 'SUCCESS']
+        }
         [number: 103, result: options.prodResult ?: 'SUCCESS']
     })
     binding.setVariable('input', { Map values ->
@@ -122,16 +164,18 @@ def simulate = { String filename, Map options = [:] ->
         }
         return '{}'
     })
-    def failed = false
+    def failure = null
     try {
         def pipeline = new GroovyShell(binding).parse(new File(root, 'vars/' + filename))
         pipeline.call(config + (options.disabled ? [enabled: false] : [:]))
-    } catch (IllegalStateException expected) {
-        failed = true
+    } catch (IllegalStateException | InterruptedException expected) {
+        failure = expected
     }
     assert !calls.contains('properties'): "${filename} must leave Job properties to JCasC"
     [calls: calls, credentialGroups: credentialGroups, inspectedBuilds: inspectedBuilds,
-     written: written, archives: archives, failed: failed]
+     written: written, archives: archives, summaryDownloads: summaryDownloads,
+     summaryCommands: summaryCommands, summaryErrors: summaryErrors,
+     htmlTargets: htmlTargets, buildResult: buildState.result, failure: failure, failed: failure != null]
 }
 
 int tests = 0
@@ -165,6 +209,7 @@ def recovered = simulate('autoReleasePipeline.groovy', [recoveryParams: recovery
 assert !recovered.failed
 assert recovered.calls.count('waitForBuild') == 1
 assert !recovered.archives.contains('release-authorization.json')
+assert !recovered.calls.contains('Release Summary') && !recovered.archives.contains(reportArtifact)
 assert recovered.calls.any { it.toString().contains('release-promotion.py recover') }
 assert !recovered.calls.any { it.toString().contains('release-promotion.py promote') }
 tests++
@@ -172,6 +217,7 @@ def deploymentRecovery = recovery + [RECOVER_COORDINATOR_BUILD: '53', RECOVER_OW
 def deployedRecovery = simulate('autoReleasePipeline.groovy', [recoveryParams: deploymentRecovery])
 assert !deployedRecovery.failed
 assert !deployedRecovery.archives.contains('release-authorization.json')
+assert !deployedRecovery.calls.contains('Release Summary') && !deployedRecovery.archives.contains(reportArtifact)
 assert deployedRecovery.calls.count('build:' + releaseFolder + '/' + product + '-prod-deploy') == 1
 assert !deployedRecovery.calls.contains('build:' + product + '/prod')
 assert !deployedRecovery.calls.contains('Promote Verified Commit')
@@ -218,10 +264,30 @@ assert result.calls.any { it.toString().contains('--lean-develop') }
 assert result.calls.any { it.toString().contains('bind-source') }
 assert result.calls.indexOf('prod: Release Gate') < result.calls.indexOf('Finalize Revalidated PROD Candidate')
 assert result.calls.indexOf('Finalize Revalidated PROD Candidate') < result.calls.indexOf('Authorize Deployment Handoff')
+assert result.calls.indexOf('Authorize Deployment Handoff') < result.calls.indexOf('build:' + config.deploymentJob)
+assert result.calls.indexOf('build:' + config.deploymentJob) < result.calls.indexOf('Release Summary')
+assert result.summaryDownloads.size() == 1 && result.summaryDownloads[0].credentials == ['read']
+assert result.summaryDownloads[0].environment == [RELEASE_JENKINS_URL: config.jenkinsApiUrl,
+    SUMMARY_SOURCE_BUILD: '188', SUMMARY_PROD_BUILD: '103', SUMMARY_OWNER_BUILD: '207', SUMMARY_OWNER_RESULT: 'SUCCESS']
+assert result.summaryDownloads[0].command.contains('reports/semgrep/receipt.json')
+assert result.summaryDownloads[0].command.contains('artifact/runtime-receipt.json')
+assert result.summaryCommands.size() == 1 && result.summaryCommands[0].credentials.empty
+assert result.summaryCommands[0].environment == result.summaryDownloads[0].environment
+assert result.summaryCommands[0].command.contains('--output ' + reportArtifact)
+assert result.calls.indexOf(result.summaryDownloads[0].command) < result.calls.indexOf(result.summaryCommands[0].command)
+assert result.calls.indexOf(result.summaryCommands[0].command) < result.calls.indexOf('archive:' + reportArtifact)
+assert result.archives.count(reportArtifact) == 1
+assert result.calls.indexOf('archive:' + reportArtifact) < result.calls.indexOf('publishHTML')
+assert result.htmlTargets.size() == 1
+assert result.htmlTargets[0].reportName == '發布摘要'
+assert result.htmlTargets[0].reportDir == reportDirectory && result.htmlTargets[0].reportFiles == 'index.html'
+assert result.htmlTargets[0].includes == 'index.html' && result.htmlTargets[0].keepAll == true
+assert result.htmlTargets[0].alwaysLinkToLastBuild == false && result.htmlTargets[0].allowMissing == false
 tests++
 def selected = simulate('autoReleasePipeline.groovy', [releaseParams: releaseParams + [RELEASE_DEVELOP_BUILD: '123456789']])
 assert !selected.failed && !selected.calls.contains('waitForBuild')
 assert selected.inspectedBuilds.first() == [branch: 'develop', build: '123456789']
+assert selected.summaryDownloads[0].environment.SUMMARY_SOURCE_BUILD == '123456789'
 assert new JsonSlurperClassic().parseText(selected.written['release-authorization.json']).source_build == 123456789
 tests++
 def duplicate = simulate('autoReleasePipeline.groovy', [sourceStatus: 'FINALIZED_DUPLICATE'])
@@ -229,6 +295,7 @@ assert !duplicate.failed
 assert !duplicate.calls.contains('Prepare Managed Release Prerequisites')
 assert !duplicate.calls.contains('Promote Verified Commit')
 assert !duplicate.calls.any { it.toString().startsWith('build:') }
+assert !duplicate.calls.contains('Release Summary') && !duplicate.archives.contains(reportArtifact)
 tests++
 for (options in [[disabled: true], [wrongCause: true],
                  [failStage: 'develop: Release Gate'], [review: 'BLOCKED'],
@@ -272,8 +339,40 @@ for (options in [[prodResult: 'FAILURE'], [wrongProdSha: true], [failStage: 'pro
     result = simulate('autoReleasePipeline.groovy', options)
     assert result.failed
     assert !result.calls.contains('build:' + releaseFolder + '/' + product + '-prod-deploy')
+    assert !result.calls.contains('Release Summary') && !result.archives.contains(reportArtifact)
+    assert result.archives.contains('prod/identity.json')
     tests++
 }
+def ownerFailed = simulate('autoReleasePipeline.groovy', [ownerResult: 'FAILURE'])
+assert ownerFailed.failed && ownerFailed.failure.message == 'PROD runtime deployment failed; inspect its receipt'
+assert ownerFailed.calls.contains('Release Summary') && ownerFailed.archives.contains(reportArtifact)
+assert ownerFailed.calls.indexOf('failed-stage:PROD Runtime Deployment') < ownerFailed.calls.indexOf('Release Summary')
+assert ownerFailed.archives.containsAll(['finalization.json', 'deployment-request.json'])
+assert ownerFailed.summaryCommands[0].environment.SUMMARY_OWNER_RESULT == 'FAILURE'
+assert ownerFailed.calls.count('build:' + config.deploymentJob) == 1 && ownerFailed.htmlTargets.size() == 1
+tests++
+def ownerUnstarted = simulate('autoReleasePipeline.groovy', [ownerStartFailure: true])
+assert ownerUnstarted.failed && !ownerUnstarted.calls.contains('Release Summary') && !ownerUnstarted.archives.contains(reportArtifact)
+tests++
+for (options in [[publishFailure: true], [renderFailure: true], [summaryArchiveFailure: true],
+                 [publishFailure: true, ownerResult: 'FAILURE']]) {
+    def withSummaryError = simulate('autoReleasePipeline.groovy', options)
+    assert withSummaryError.failed == (options.ownerResult == 'FAILURE')
+    assert withSummaryError.buildResult == 'SUCCESS' && withSummaryError.summaryErrors.size() == 1
+    assert withSummaryError.calls.count('build:' + config.deploymentJob) == 1
+    def archiveSucceeded = !options.renderFailure && !options.summaryArchiveFailure
+    assert withSummaryError.archives.contains(reportArtifact) == archiveSucceeded
+    assert withSummaryError.htmlTargets.size() == (archiveSucceeded ? 1 : 0)
+    assert withSummaryError.archives.containsAll(['finalization.json', 'deployment-request.json'])
+    if (withSummaryError.failed) {
+        assert withSummaryError.failure.message == 'PROD runtime deployment failed; inspect its receipt'
+    }
+    tests++
+}
+def summaryInterrupted = simulate('autoReleasePipeline.groovy', [summaryInterrupted: true])
+assert summaryInterrupted.failure instanceof InterruptedException && summaryInterrupted.summaryErrors.empty
+assert !summaryInterrupted.archives.contains(reportArtifact)
+tests++
 result = simulate('autoReleasePipeline.groovy', [review: 'NEEDS_APPROVAL'])
 assert result.failed && result.calls.count('input') == 0 // Lean develop cannot be waived into PROD.
 tests++

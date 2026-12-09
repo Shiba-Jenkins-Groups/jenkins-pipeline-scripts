@@ -25,7 +25,7 @@ def simulate = { String filename, Map options = [:] ->
         type && type != cause._class ? [] : [cause]
     }])
     binding.setVariable('error', { String message -> throw new IllegalStateException(message) })
-    ['properties', 'archiveArtifacts', 'checkout', 'writeFile'].each { name ->
+    ['properties', 'archiveArtifacts', 'checkout', 'writeFile', 'publishHTML'].each { name ->
         binding.setVariable(name, { Object value ->
             calls << name
             if (name == 'archiveArtifacts' && options.archiveFailure) { throw new IllegalStateException('archive unavailable') }
@@ -35,7 +35,7 @@ def simulate = { String filename, Map options = [:] ->
     ['disableConcurrentBuilds', 'pipelineTriggers', 'upstream', 'usernamePassword', 'file', 'text', 'string', 'parameters'].each { name ->
         binding.setVariable(name, { Object... value -> [step: name] })
     }
-    ['node', 'dir', 'withEnv', 'withCredentials', 'timeout'].each { name ->
+    ['node', 'dir', 'withEnv', 'withCredentials', 'timeout', 'catchError'].each { name ->
         binding.setVariable(name, { Object value, Closure body -> body() })
     }
     ['usernamePassword', 'file'].each { name ->

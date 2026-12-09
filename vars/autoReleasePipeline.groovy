@@ -570,11 +570,62 @@ python3 control/release-promotion.py handoff --promotion promotion.json --finali
                 }
                 archiveArtifacts artifacts: 'deployment-request.json', allowEmptyArchive: false
             }
-            stage('PROD Runtime Deployment') {
-                def deployed = build(job: config.deploymentJob, wait: true, propagate: false,
-                    parameters: [text(name: 'SIGNED_RELEASE_REQUEST', value: readFile('deployment-request.json'))])
-                if (deployed.result != 'SUCCESS') { error('PROD runtime deployment failed; inspect its receipt') }
-                currentBuild.description = "prod ${promotion.payload.merge_commit.take(12)}; deploy #${deployed.number}"
+            def deployed
+            try {
+                stage('PROD Runtime Deployment') {
+                    deployed = build(job: config.deploymentJob, wait: true, propagate: false,
+                        parameters: [text(name: 'SIGNED_RELEASE_REQUEST', value: readFile('deployment-request.json'))])
+                    if (deployed.result != 'SUCCESS') { error('PROD runtime deployment failed; inspect its receipt') }
+                    currentBuild.description = "prod ${promotion.payload.merge_commit.take(12)}; deploy #${deployed.number}"
+                }
+            } finally {
+                if (normalRelease && deployed != null) {
+                    stage('Release Summary') {
+                        catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE', catchInterruptions: false,
+                            message: 'Release summary unavailable; use the original build evidence') {
+                            writeFile file: 'control/release-summary.py',
+                                text: libraryResource('scripts/common/release-summary.py')
+                            withEnv(["RELEASE_JENKINS_URL=${config.jenkinsApiUrl}", "SUMMARY_SOURCE_BUILD=${sourceBuild}",
+                                     "SUMMARY_PROD_BUILD=${prodRun.number}", "SUMMARY_OWNER_BUILD=${deployed.number}",
+                                     "SUMMARY_OWNER_RESULT=${deployed.result}"]) {
+                                withCredentials([usernamePassword(credentialsId: config.jenkinsReadCredentials,
+                                    usernameVariable: 'JENKINS_API_USER', passwordVariable: 'JENKINS_API_TOKEN')]) {
+                                    sh '''python3 - <<'PY'
+import os
+import runpy
+from pathlib import Path
+
+get = runpy.run_path("control/release-evidence.py")["jenkins_get"]
+root = Path("summary-input")
+root.mkdir(exist_ok=True)
+source = int(os.environ["SUMMARY_SOURCE_BUILD"])
+owner = int(os.environ["SUMMARY_OWNER_BUILD"])
+base = os.environ["RELEASE_JENKINS_URL"]
+assert source > 0 and owner > 0
+for name, path in (
+    ("semgrep-receipt", f"/job/shiba-go-ditch-api-project/job/develop/{source}/artifact/reports/semgrep/receipt.json"),
+    ("owner-receipt", f"/job/shiba-release-automation/job/shiba-go-ditch-api-project-prod-deploy/{owner}/artifact/runtime-receipt.json"),
+):
+    try:
+        data = get(base, path, max_xml_bytes=256 * 1024)
+    except (OSError, ValueError):
+        print(f"Release summary: {name} unavailable")
+        continue
+    (root / f"{name}.json").write_bytes(data)
+PY'''
+                                }
+                                sh '''python3 control/release-summary.py --root . --build-url "$BUILD_URL" \
+    --source-build "$SUMMARY_SOURCE_BUILD" --prod-build "$SUMMARY_PROD_BUILD" \
+    --owner-build "$SUMMARY_OWNER_BUILD" --owner-result "$SUMMARY_OWNER_RESULT" \
+    --output reports/release-summary/index.html'''
+                            }
+                            archiveArtifacts artifacts: 'reports/release-summary/index.html', allowEmptyArchive: false
+                            publishHTML target: [reportDir: 'reports/release-summary', reportFiles: 'index.html',
+                                reportName: '發布摘要', includes: 'index.html', keepAll: true,
+                                alwaysLinkToLastBuild: false, allowMissing: false]
+                        }
+                    }
+                }
             }
           } finally {
             stage('Archive Evidence and Release Workspace') {
