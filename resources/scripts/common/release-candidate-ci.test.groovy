@@ -48,6 +48,7 @@ def simulate = { boolean enabled, Map options = [:] ->
             return "LANGUAGE=go\nBUILD_TOOL=go\nPOLICY_NAME=${branch}\nDO_PROD_DEPLOY=${branch == 'prod'}\nDO_ARTIFACT_PUBLISH=true\nDO_GIT_TAG=true\nDO_PACKAGE=true\nDO_DOCKER_BUILD=true\nDO_SCAN=true\nDO_PUSH=true\nDO_DEPLOY=true\nDO_K3S_VERIFY=true\nDEPLOY_NAMESPACE=${branch == 'prod' ? 'prod' : 'dev'}\nPIPELINE_TRUST=trusted\nDO_SECRET_SCAN=true"
         }
         if (options.buildFailure && command.contains('/go-build.sh')) { throw new IllegalStateException('Build is not waivable') }
+        if (options.semgrepFailure && command.contains('/semgrep-source-scan.sh')) { throw new IllegalStateException('Semgrep failed') }
         if (command.contains("--stage 'Test'")) { return options.testResult ?: 0 }
         return 0
     })
@@ -59,6 +60,7 @@ def simulate = { boolean enabled, Map options = [:] ->
             releaseFinalizeAfterVerification: true, fastContractCommand: "echo 'offline contract'", deployInputGate: false,
             dockerPruneEnabled: false, ciCapacityBuilder: options.ciBuilder ?: false,
             developLeanFlow: options.lean ?: false,
+            semgrepSourceScan: options.semgrep ?: false,
             profile: options.profile ?: 'full',
             runtimeVerification: options.compose ? 'container' : null, scanAuthority: options.compose && enabled ? 'coordinator' : null
         ])
@@ -102,6 +104,22 @@ assert lean.calls.any { it.contains('/go-build.sh') }
 assert lean.calls.any { it.contains('/go-test.sh') }
 assert lean.environment.DO_ARTIFACT_PUBLISH == 'false'
 assert lean.environment.DO_K3S_VERIFY == 'false'
+
+def semgrepCommand = 'bash scripts/ci/semgrep-source-scan.sh'
+def semgrepArtifacts = 'archive:reports/semgrep/semgrep.json,reports/semgrep/semgrep.sarif,reports/semgrep/receipt.json'
+assert !lean.calls.contains(semgrepCommand)
+def scanned = simulate(true, [branch: 'develop', lean: true, semgrep: true])
+assert !scanned.failed && scanned.result == 'SUCCESS'
+def secretScan = scanned.calls.indexOf('bash .pipeline/scripts/common/secret-scan.sh')
+def sourceScan = scanned.calls.indexOf(semgrepCommand)
+def archiveScan = scanned.calls.indexOf(semgrepArtifacts)
+def sourceBuild = scanned.calls.findIndexOf { it.contains('/go-build.sh') }
+assert secretScan >= 0 && secretScan < sourceScan && sourceScan < archiveScan && archiveScan < sourceBuild
+def scanFailure = simulate(true, [branch: 'develop', lean: true, semgrep: true, semgrepFailure: true])
+assert scanFailure.failed && scanFailure.failureReason == 'Semgrep failed'
+assert !scanFailure.calls.any { it.contains('/go-build.sh') || it == semgrepArtifacts }
+println 'PASS: optional Semgrep stage order, archiving, and tool failure on App develop'
+
 candidate = simulate(true, [testResult: 10])
 assert !candidate.failed && candidate.result == 'UNSTABLE'
 assert candidate.calls.contains('bash .pipeline/scripts/cd.sh harbor-push')
@@ -113,8 +131,9 @@ for (options in [[testResult: 2], [buildFailure: true], [profile: 'ci-only']]) {
 }
 println 'PASS: 8 offline candidate/lean-develop/legacy CI flow cases (not Jenkins CPS integration)'
 
-def compose = simulate(true, [compose: true])
+def compose = simulate(true, [compose: true, semgrep: true])
 assert !compose.failed
+assert !compose.calls.contains(semgrepCommand) && !compose.calls.contains(semgrepArtifacts)
 assert compose.calls.contains('python3 .pipeline/scripts/common/runtime-image-verify.py')
 assert !compose.calls.any { it.contains('cd.sh deploy') || it.contains('smoke-test.sh') || it.contains("--stage 'Dependency Scan'") || it.contains("--stage 'Image Scan'") || it.contains("--stage 'Harbor Vulnerability Report'") }
 assert compose.environment.RELEASE_CANDIDATE_MODE == 'controlled-compose-v2'

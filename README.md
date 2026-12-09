@@ -91,6 +91,7 @@ Prepare（Checkout → Load Scripts → Detect）
 | Checkout | 唯一一次 SCM checkout；全域停用 Declarative 預設 checkout，避免重複 fetch |
 | Load Scripts | 透過 `libraryResource()` 將 scripts 寫入 Agent `.pipeline/` |
 | Detect | 偵測語言、Build Tool、appName；`branch-policy.sh` 推導政策旗標注入 env |
+| Semgrep SAST | Shiba App 精簡 develop CI 以 `semgrepSourceScan: true` 啟用，在 Secret Scan 後、Build 前執行專案掃描程式並封存 `reports/semgrep/`。階段契約由 App 的 CI/CD 發布與營運操作準則維護。 |
 | Build | 依語言執行建置 |
 | Test | 依 `TEST_LEVEL` 政策旗標決定測試檔位 |
 | Archive | 產出物命名、上傳 Nexus `raw-artifacts`（版本化路徑，單一真相），寫 build.env |

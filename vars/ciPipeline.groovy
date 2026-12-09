@@ -214,6 +214,15 @@ def call(Map config = [:]) {
                         }
                     }
 
+                    stage('Semgrep SAST') {
+                        when { expression { leanDevelop && config.semgrepSourceScan == true } }
+                        options { timeout(time: 10, unit: 'MINUTES') }
+                        steps {
+                            sh 'bash scripts/ci/semgrep-source-scan.sh'
+                            archiveArtifacts artifacts: 'reports/semgrep/semgrep.json,reports/semgrep/semgrep.sarif,reports/semgrep/receipt.json'
+                        }
+                    }
+
                     stage('Early Capacity Admission') {
                         when { expression { appCapacityBuilder && !leanDevelop && ciStages.build } }
                         steps {
