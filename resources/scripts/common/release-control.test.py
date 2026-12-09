@@ -4,6 +4,7 @@ import copy
 import datetime as dt
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -206,24 +207,52 @@ class Controls(unittest.TestCase):
             adapter.runtime_ready(dict(job, buildable=False), {'computer': [node]}, 'mac-prod')
 
     def test_scanner_collection_pins_flags_and_native_digest(self):
-        calls = []
         self.evidence["immutable_image"] = "localhost:9290/app@" + self.fixture.digest
         out = self.root / "collected"
+        sdk = self.root / "go1.27.5"
+        go = str(sdk / "bin/go")
+        scanner_dir = None
+
+        def check_go_env(env):
+            self.assertEqual(env["GOROOT"], str(sdk))
+            self.assertEqual(env["GOTOOLCHAIN"], "local")
+            self.assertEqual(env["PATH"].split(os.pathsep)[0], str(sdk / "bin"))
+            self.assertEqual(env["GOWORK"], "off")
+            self.assertEqual(env["GOFLAGS"], "")
+
         def run(command, cwd, env):
-            calls.append(command)
+            nonlocal scanner_dir
             self.assertNotIn("TRIVY_IGNORE_UNFIXED", env)
             self.assertNotIn("HARBOR_PASS", env)
             if command[:3] == ["git", "rev-parse", "HEAD"]: return self.evidence["commit"]
             if command[0] == "git": return ""
-            if command[0] == "govulncheck":
+            if command[:2] == ["go", "env"]:
+                self.assertEqual(command[2:], ["-json", "GOROOT", "GOVERSION"])
+                self.assertEqual(cwd, self.root)
+                self.assertEqual(env["GOTOOLCHAIN"], "auto")
+                return json.dumps({"GOROOT": str(sdk), "GOVERSION": "go1.27.5"})
+            if command[:2] == [go, "install"]:
+                check_go_env(env)
+                self.assertEqual(command[2:], ["golang.org/x/vuln/cmd/govulncheck@v1.10.0"])
+                scanner_dir = cwd
+                self.assertTrue(scanner_dir.is_dir())
+                self.assertEqual(env["GOBIN"], str(scanner_dir))
+                return ""
+            if Path(command[0]).name == "govulncheck":
+                check_go_env(env)
+                self.assertEqual(command, [str(scanner_dir / "govulncheck"), "-json", "./..."])
+                self.assertEqual(cwd, self.root)
+                self.assertEqual(env["GOVULNDB"], "https://vuln.go.dev")
                 return json.dumps({"config": {"scanner_version": "test", "db_last_modified": "2026-09-08"}})
-            if command[:2] == ["go", "list"]:
+            if command[:2] == [go, "list"]:
+                check_go_env(env)
                 self.assertEqual(env["GOOS"], "linux")
                 self.assertEqual(env["GOARCH"], "arm64")
                 self.assertEqual(env["CGO_ENABLED"], "0")
                 return "example/app\ngolang.org/x/crypto/argon2\n"
-            if command[:2] == ["go", "version"]:
-                return "go version go1.26.6 linux/arm64"
+            if command == [go, "version"]:
+                check_go_env(env)
+                return "go version go1.27.5 linux/arm64"
             if "image" in command:
                 self.assertEqual(command[command.index("--ignorefile") + 1], "/dev/null")
                 self.assertEqual(command[command.index("--config") + 1], "/dev/null")
@@ -241,8 +270,10 @@ class Controls(unittest.TestCase):
             self.evidence["reports"] = []
             adapter.scan(self.evidence, self.root, out, "http://harbor.invalid")
         self.assertEqual(len(self.evidence["reports"]), 3)
-        self.assertTrue((out / "package-graphs.json").is_file())
+        graph = json.loads((out / "package-graphs.json").read_text())
+        self.assertEqual(graph["go_version"], "go version go1.27.5 linux/arm64")
         self.assertTrue((out / "evidence.json").is_file())
+        self.assertFalse(scanner_dir.exists())
 
     def setup_git(self):
         remote, source = self.root / "remote.git", self.root / "source"

@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -33,6 +34,7 @@ STAGES = ["Checkout", "Load Scripts", "Detect", "Early Capacity Admission", "Sec
           "Image Scan", "Harbor Push", "Harbor Vulnerability Report", "Smoke Test",
           "Deployment Verification — k3s", "Declarative: Post Actions"]
 FINALIZE = "Release Finalization — Artifact / Git Tag"
+GOVULNCHECK_PACKAGE = "golang.org/x/vuln/cmd/govulncheck@v1.10.0"
 LEAN_STAGES = ["Checkout", "Load Scripts", "Detect", "Secret Scan", "Build", "Test",
                "Package / Publish / Tag", "Declarative: Post Actions"]
 LEAN_SKIPPED = ["Runtime Image Verification", "Early Capacity Admission", "Fast Contract Test", "Dependency Scan",
@@ -430,7 +432,20 @@ def scan(evidence, source, root, harbor_url):
     trivy_ref = save_raw(root, "trivy-native.json", raw_trivy.encode())
     version = json.loads(run(["trivy", "--cache-dir", str(cache), "--version", "--format", "json"], root, env))
     trivy = json.loads(raw_trivy)
-    raw_go = run(["govulncheck", "-json", "./..."], source, env)
+    # Use the verified checkout's SDK for the scanner build, source scan and package graphs.
+    sdk = json.loads(run(["go", "env", "-json", "GOROOT", "GOVERSION"], source,
+                         dict(env, GOTOOLCHAIN="auto")))
+    goroot = Path(sdk["GOROOT"])
+    require(goroot.is_absolute(), "invalid scanner Go SDK path")
+    go_bin = goroot / "bin"
+    go = str(go_bin / "go")
+    go_env = dict(env, GOROOT=str(goroot), GOTOOLCHAIN="local",
+                  PATH=str(go_bin) + os.pathsep + env["PATH"])
+    go_version = run([go, "version"], source, go_env).strip()
+    require(go_version.startswith("go version " + sdk["GOVERSION"] + " "), "scanner Go SDK version mismatch")
+    with tempfile.TemporaryDirectory(prefix="shiba-release-govulncheck-") as tools:
+        run([go, "install", GOVULNCHECK_PACKAGE], Path(tools), dict(go_env, GOBIN=tools))
+        raw_go = run([str(Path(tools) / "govulncheck"), "-json", "./..."], source, go_env)
     save_raw(root, "govulncheck-stream.jsonl", raw_go.encode())
     go_messages = stream_objects(raw_go)
     go_ref = save(root, "govulncheck-native.json", {"messages": go_messages})
@@ -439,8 +454,8 @@ def scan(evidence, source, root, harbor_url):
     go_config = configs[0]
     graphs = []
     for spec in PACKAGE_GRAPHS:
-        graph_env = dict(env, GOOS="linux", GOARCH="arm64", CGO_ENABLED="0")
-        command = ["go", "list", "-mod=readonly", "-deps"]
+        graph_env = dict(go_env, GOOS="linux", GOARCH="arm64", CGO_ENABLED="0")
+        command = [go, "list", "-mod=readonly", "-deps"]
         if spec["test"]:
             command.append("-test")
         command.extend(["-tags=" + spec["tags"], spec["target"]])
@@ -449,7 +464,7 @@ def scan(evidence, source, root, harbor_url):
         graphs.append({**spec, "goos": "linux", "goarch": "arm64", "cgo_enabled": "0", "packages": packages})
     evidence["package_graph"] = save(root, "package-graphs.json", {
         "schema_version": 1, "complete": True, "commit": evidence["commit"],
-        "go_version": run(["go", "version"], source, env).strip(), "graphs": graphs})
+        "go_version": go_version, "graphs": graphs})
     harbor = module("release_harbor", "harbor-vulnerability-report.py")
     api = harbor.HarborAPI(harbor_url, os.environ["HARBOR_USER"], os.environ["HARBOR_PASS"])
     item = harbor.scan_image(api, evidence["immutable_image"], timeout_seconds=600, poll_seconds=3)
