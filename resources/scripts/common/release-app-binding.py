@@ -2,7 +2,9 @@
 """Native-only App identity handoff, imported by the trusted deployment owner.
 
 The caller MUST validate the signed release request before begin(), retain its
-App lifecycle EX descriptor, and call finish() only after final_identity(). This
+App lifecycle EX descriptor, and call finish() only after final_identity(). A
+coordinated startup may activate_provisional() after checking the launched
+container identity, before the App can get approval from the resumed Owner. This
 module never deploys a container, opens SQLite, or retries a failed transaction.
 All runtime effects belong to that same Jenkins owner invocation. No standalone
 mutation CLI is provided: release-deploy.py is the signed public entry point.
@@ -614,6 +616,11 @@ class AppBinding:
         self.phase = "preflight"
         self.completed = False
         self.repair_mode = False
+        self.provisional_attempted = False
+        self.provisional_finalize_attempted = False
+        self.admission_release_started = False
+        self.resumed_owner = None
+        self.committed_after = None
 
     def lock(self, path, create_missing=False):
         directory(path.parent)
@@ -666,14 +673,16 @@ class AppBinding:
             require(getattr(self, "job_path", None) == path and read(path) == self.job_raw,
                     "foreign_consumer_job")
 
-    def validate_target(self, raw, expected, new=False, retired=False):
+    def validate_target(self, raw, expected, new=False, retired=False, *, provisional=False):
         require(raw["Id"] == expected["id"] and raw["Image"] == expected["image_id"], "app_docker_identity_mismatch")
         if retired:
             require(raw["State"].get("Running") is False and raw["State"].get("Restarting") is False
                     and not raw["State"].get("Paused"), "previous_app_not_inactive")
         else:
-            require(raw["State"].get("Running") is True and not raw["State"].get("Restarting")
-                    and raw["State"].get("Health", {}).get("Status") == "healthy", "app_not_healthy")
+            state = raw["State"]
+            health = state.get("Health", {}).get("Status")
+            require(state.get("Running") is True and not state.get("Restarting")
+                    and (health == "healthy" or (provisional and health == "starting")), "app_not_healthy")
         labels = raw["Config"].get("Labels") or {}
         require(all(labels.get(key) == value for key, value in expected["labels"].items()), "app_labels_mismatch")
         require(raw["HostConfig"]["RestartPolicy"]["Name"] == expected["restart_policy"] == "unless-stopped",
@@ -884,10 +893,11 @@ class AppBinding:
                 path = self.root / name if name == "consumer-admission.json" else self.owner_directory / name
                 require(sha(read(path)) == digest, "repair_binding_hash_mismatch")
 
-    def qualify_observed(self, observed):
+    def qualify_observed(self, observed, *, provisional=False):
         require(isinstance(observed, dict)
                 and all(observed.get(name) == self.request[name] for name in ("commit", "version", "digest"))
-                and observed.get("image_id") == self.expected_image_id and observed.get("heartbeat") == 200
+                and observed.get("image_id") == self.expected_image_id
+                and (provisional or observed.get("heartbeat") == 200)
                 and observed.get("compose_project") == "shiba-goditch-prod"
                 and SHA.fullmatch(observed.get("container_id", "")), "unqualified_deployment_observation")
         require(observed["container_id"] != self.old_target["id"], "new_app_container_required")
@@ -917,121 +927,215 @@ class AppBinding:
         require(self.io.engine(self) == self.config["services"]["app"]["docker"]["engine_id"]
                 and self.io.image(self) == self.expected_image_id, "docker_target_changed")
 
-    def env_for_deploy(self, base_env):
+    def deploy_scope(self):
+        if self.phase in {"app-awaiting-health", "app-health-verified"}:
+            return self.job["resource_keys"]
         require(self.phase == "deploy-admitted", "binding_not_admitted")
+        return self.scope
+
+    def env_for_deploy(self, base_env):
+        scope = self.deploy_scope()
         require(not any(name in base_env for name in ("SHIBA_SERVICE_CONTROL_JOB_ID", "SHIBA_SERVICE_CONTROL_ADMISSION_FDS")),
                 "foreign_inherited_admission")
         return dict(base_env, SHIBA_SERVICE_CONTROL_ADMISSION_FILE=str(self.root / "consumer-admission.json"),
-                    SHIBA_SERVICE_CONTROL_ADMISSION_FDS=json.dumps({key: self.fds[key] for key in self.scope}),
+                    SHIBA_SERVICE_CONTROL_ADMISSION_FDS=json.dumps({key: self.fds[key] for key in scope}),
                     SHIBA_SERVICE_CONTROL_JOB_ID=self.id, SHIBA_SERVICE_CONTROL_CONSUMER_ID=CONSUMER,
                     SHIBA_SERVICE_CONTROL_REEXEC_CONSUMER=CONSUMER, SHIBA_LIFECYCLE_LOCK_FD=str(self.lifecycle_fd),
                     SHIBA_RUNTIME_ROOT=str(self.runtime), PYTHONDONTWRITEBYTECODE="1")
 
     def pass_fds(self):
-        return tuple([self.lifecycle_fd] + [self.fds[key] for key in self.scope])
+        return tuple([self.lifecycle_fd] + [self.fds[key] for key in self.deploy_scope()])
 
-    def finish(self, observed):
+    def app_process_generation(self, raw):
+        state = raw["State"]
+        started_at = state.get("StartedAt")
+        count = raw.get("RestartCount")
+        require(state.get("Status") == "running" and not state.get("Paused") and not state.get("OOMKilled")
+                and isinstance(started_at, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z", started_at)
+                and not started_at.startswith("0001-") and type(count) is int and count >= 0,
+                "app_process_generation_unavailable")
+        values = dict(value.split("=", 1) for value in raw["Config"]["Env"])
+        require(values.get("APP_ENV") == "prod" and values.get("STORAGE_BUCKET") == "shiba-prod",
+                "app_runtime_environment_changed")
+        return {"started_at": started_at, "restart_count": count}
+
+    def activate_provisional(self, observed):
+        """Commit the status-only identity and resume the Owner, retaining admission."""
         try:
-            require(self.phase == ("repair-ready" if self.repair_mode else "deploy-admitted")
-                    and not self.completed, "binding_finish_not_repeatable")
-            for fd in self.fds.values():
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.assert_pending()
-            self.assert_sources()
-            require(read(self.journal) == self.journal_raw and self.io.owner(self) is None, "paused_owner_state_changed")
-            self.qualify_observed(observed)
-            if self.repair_mode:
-                require(observed == self.repair_observed, "repair_observation_changed")
-                self.assert_repair_runtime()
-            new_id = observed["container_id"]
-            self.new_key = "docker:" + self.config["services"]["app"]["docker"]["engine_id"] + ":" + new_id
-            require(not self.prefix(self.new_key).with_suffix(".state.json").exists()
-                    and not self.prefix(self.new_key).with_suffix(".pending").exists(), "new_resource_already_has_intent")
-            self.fds[self.new_key] = self.lock(self.prefix(self.new_key).with_suffix(".lock"), True)
-            new_target = self.target_for(new_id)
-            self.validate_target(self.io.app(self, new_id), new_target, True)
-            require(self.io.engine(self) == self.config["services"]["app"]["docker"]["engine_id"]
-                    and self.io.image(self) == self.expected_image_id, "docker_target_changed")
-            new_pending = self.prefix(self.new_key).with_suffix(".pending")
-            create(new_pending, (self.id + "\n").encode())
-            self.owned_pending.append(new_pending)
-            config, registry, consumers, installed = map(copy.deepcopy, (self.config, self.registry, self.consumers, self.installed))
-            for app in (config["services"]["app"], registry["services"]["app"]):
-                app["docker"]["targets"] = [new_target]
-                app["revision"] += 1
-            registry["registry_revision"] += 1
-            registry["evidence"]["app"] = {"verified": True, "checked_at": stamp(),
-                "note": "Status identity only, trusted owner deployment " + self.request["version"] +
-                        " commit " + self.request["commit"] + " digest " + self.request["digest"] +
-                        "; active binding transaction " + self.id + ". No App control grant added."}
-            for entry in consumers["consumers"].values():
-                if self.old_key in entry["resource_keys"]:
-                    entry["resource_keys"] = [self.new_key if key == self.old_key else key for key in entry["resource_keys"]]
-            installed["owner_config_sha256"] = sha(encoded(config) + b"\n")
-            installed["identity"]["registry_digest"] = sha(encoded(registry))
-            installed["identity"]["consumer_config_digest"] = sha(encoded(consumers))
-            after = {self.owner_directory / "owner.json": encoded(config) + b"\n",
-                     self.owner_directory / "registry.json": encoded(registry) + b"\n",
-                     self.root / "consumer-admission.json": encoded(consumers) + b"\n",
-                     self.owner_directory / "installation.json": encoded(installed) + b"\n"}
-            self.event("commit-authorized", observed=observed,
-                       after_sha256={str(path): sha(data) for path, data in after.items()})
-            state = {"schema_version": 1, "resource_key": self.new_key, "desired_state": "running", "updated_at": stamp()}
-            create(self.prefix(self.new_key).with_suffix(".state.json"), encoded(state) + b"\n")
-            self.event("new-intent-written")
-            if not self.repair_mode:
-                self.job["resource_keys"] = sorted(self.new_key if key == self.old_key else key for key in self.scope)
-                self.job_raw = encoded(self.job) + b"\n"
-                replace(self.job_path, self.job_raw)
-            for path, data in after.items():
-                replace(path, data)
-                self.event("committed-" + path.name)
-            require(all(read(path) == data for path, data in after.items())
-                    and self.source_pins() == self.pins and read(self.journal) == self.journal_raw,
-                    "binding_commit_verification_failed")
-            self.assert_pending()
-            # Same binary reopens the unchanged historical journal only after
-            # every pointer and new intent is committed. Pending resource files
-            # still reject all new work until resume has been observed.
-            os.close(self.journal_fd)
-            self.lock_fds.remove(self.journal_fd)
-            os.rename(self.pending, self.backup / "owner-upgrade.pending.committed.json")
-            sync(self.owner_directory)
-            sync(self.backup)
-            try:
-                owner_after = self.io.resume(self)
-            except BaseException:
-                # A partial bootstrap may be live; do not kill it or reopen
-                # admission. Startup remains closed if that process exits.
-                create(self.pending, self.pending_raw)
+            require(not self.repair_mode and self.phase == "deploy-admitted"
+                    and not self.provisional_attempted, "binding_provisional_not_repeatable")
+            self.provisional_attempted = True
+            self.commit_and_resume(observed, provisional=True)
+            receipt = {"schema_version": 1, "kind": "active-app-binding", "status": "provisional",
+                       "transaction_id": self.id, "backup": str(self.backup),
+                       "container_id": observed["container_id"], "image_id": self.expected_image_id,
+                       "app_process_generation": self.provisional_generation,
+                       "owner_state": "resumed", "binding_committed": True, "admission_released": False}
+            self.event("app-awaiting-health", receipt=receipt)
+            return receipt
+        except BaseException as error:
+            public = self.failure(error)
+            if isinstance(error, (KeyboardInterrupt, SystemExit)):
                 raise
-            self.owner_paused = False
-            self.event("owner-resumed", owner_after=owner_after)
-            require(all(read(path) == data for path, data in after.items()) and self.source_pins() == self.pins,
-                    "binding_changed_during_owner_resume")
-            if not self.repair_mode:
-                require(read(self.job_path) == self.job_raw, "foreign_job_before_release")
-                self.job_path.unlink()
-                sync(self.job_path.parent)
-            for path in self.owned_pending:
-                require(read(path) == (self.id + "\n").encode(), "foreign_pending_before_release")
-                path.unlink()
-            sync(self.resources)
-            self.completed = True
-            result = {"schema_version": 1, "kind": "active-app-binding", "status": "completed",
-                      "transaction_id": self.id, "backup": str(self.backup), "old_app_key": self.old_key,
-                      "new_app_key": self.new_key, "owner_binary_unchanged": True,
-                      "other_services_unchanged": True, "credentials_unchanged": True,
-                      "historical_journal_preserved": True, "app_control": "status-only"}
-            if self.repair_mode:
-                result["mode"] = "ready-repair"
-            create(self.backup / "completed.json", encoded(result) + b"\n")
-            return result
+            raise BindingError("app_binding_provisional_failed_preserved", public) from None
+
+    def finish(self, observed, *, persist=None):
+        try:
+            if self.provisional_attempted:
+                require(not self.provisional_finalize_attempted, "binding_provisional_health_not_repeatable")
+                self.provisional_finalize_attempted = True
+                self.verify_provisional_health(observed)
+                self.event("app-health-verified", observed=observed, app_process_generation=self.provisional_generation)
+                if persist is not None:
+                    persist()
+                    self.verify_provisional_health(observed)
+                    self.event("app-persistence-verified", app_process_generation=self.provisional_generation)
+            else:
+                require(persist is None, "persistence_requires_provisional_app_binding")
+                self.commit_and_resume(observed, provisional=False)
+            return self.release_admission()
         except BaseException as error:
             public = self.failure(error)
             if isinstance(error, (KeyboardInterrupt, SystemExit)):
                 raise
             raise BindingError("app_binding_finish_failed_preserved", public) from None
+
+    def verify_provisional_health(self, observed):
+        require(self.phase in {"app-awaiting-health", "app-health-verified"} and not self.completed,
+                "binding_provisional_health_not_repeatable")
+        # A checked child lease can have used SH descriptors. Return to the
+        # transaction's EX lock scope before checking or removing its fences.
+        for fd in (self.lifecycle_fd, *self.fds.values()):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.qualify_observed(observed)
+        self.assert_pending()
+        require(not os.path.lexists(self.pending)
+                and read(self.backup / "owner-upgrade.pending.committed.json") == self.pending_raw,
+                "provisional_startup_pending_changed")
+        require(all(read(path) == data for path, data in self.committed_after.items())
+                and self.source_pins() == self.pins
+                and all(sha(read(Path(path))) == value for path, value in self.states.items())
+                and read(self.prefix(self.new_key).with_suffix(".state.json")) == self.new_intent_raw,
+                "provisional_binding_changed")
+        require(all(read(path) == (self.id + "\n").encode() for path in self.owned_pending)
+                and read(self.job_path) == self.job_raw, "provisional_admission_changed")
+        require(self.io.owner(self) == self.resumed_owner and read(self.journal).startswith(self.journal_raw),
+                "provisional_owner_or_history_changed")
+        container_id = observed["container_id"]
+        engine = self.config["services"]["app"]["docker"]["engine_id"]
+        require("docker:" + engine + ":" + container_id == self.new_key
+                and self.io.engine(self) == engine and self.io.image(self) == self.expected_image_id,
+                "provisional_app_target_changed")
+        raw = self.io.app(self, container_id)
+        self.validate_target(raw, self.target_for(container_id), True)
+        require(self.app_process_generation(raw) == self.provisional_generation, "provisional_app_process_changed")
+
+    def commit_and_resume(self, observed, *, provisional):
+        require(self.phase == ("repair-ready" if self.repair_mode else "deploy-admitted")
+                and not self.completed, "binding_finish_not_repeatable")
+        for fd in self.fds.values():
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assert_pending()
+        self.assert_sources()
+        require(read(self.journal) == self.journal_raw and self.io.owner(self) is None, "paused_owner_state_changed")
+        self.qualify_observed(observed, provisional=provisional)
+        if self.repair_mode:
+            require(observed == self.repair_observed, "repair_observation_changed")
+            self.assert_repair_runtime()
+        new_id = observed["container_id"]
+        self.new_key = "docker:" + self.config["services"]["app"]["docker"]["engine_id"] + ":" + new_id
+        require(not self.prefix(self.new_key).with_suffix(".state.json").exists()
+                and not self.prefix(self.new_key).with_suffix(".pending").exists(), "new_resource_already_has_intent")
+        self.fds[self.new_key] = self.lock(self.prefix(self.new_key).with_suffix(".lock"), True)
+        new_target = self.target_for(new_id)
+        raw = self.io.app(self, new_id)
+        self.validate_target(raw, new_target, True, provisional=provisional)
+        if provisional:
+            self.provisional_generation = self.app_process_generation(raw)
+        require(self.io.engine(self) == self.config["services"]["app"]["docker"]["engine_id"]
+                and self.io.image(self) == self.expected_image_id, "docker_target_changed")
+        new_pending = self.prefix(self.new_key).with_suffix(".pending")
+        create(new_pending, (self.id + "\n").encode())
+        self.owned_pending.append(new_pending)
+        config, registry, consumers, installed = map(copy.deepcopy, (self.config, self.registry, self.consumers, self.installed))
+        for app in (config["services"]["app"], registry["services"]["app"]):
+            app["docker"]["targets"] = [new_target]
+            app["revision"] += 1
+        registry["registry_revision"] += 1
+        registry["evidence"]["app"] = {"verified": True, "checked_at": stamp(),
+            "note": "Status identity only, trusted owner deployment " + self.request["version"] +
+                    " commit " + self.request["commit"] + " digest " + self.request["digest"] +
+                    "; active binding transaction " + self.id + ". No App control grant added."}
+        for entry in consumers["consumers"].values():
+            if self.old_key in entry["resource_keys"]:
+                entry["resource_keys"] = [self.new_key if key == self.old_key else key for key in entry["resource_keys"]]
+        installed["owner_config_sha256"] = sha(encoded(config) + b"\n")
+        installed["identity"]["registry_digest"] = sha(encoded(registry))
+        installed["identity"]["consumer_config_digest"] = sha(encoded(consumers))
+        after = {self.owner_directory / "owner.json": encoded(config) + b"\n",
+                 self.owner_directory / "registry.json": encoded(registry) + b"\n",
+                 self.root / "consumer-admission.json": encoded(consumers) + b"\n",
+                 self.owner_directory / "installation.json": encoded(installed) + b"\n"}
+        details = {"app_process_generation": self.provisional_generation} if provisional else {}
+        self.event("commit-authorized", observed=observed,
+                   after_sha256={str(path): sha(data) for path, data in after.items()}, **details)
+        state = {"schema_version": 1, "resource_key": self.new_key, "desired_state": "running", "updated_at": stamp()}
+        self.new_intent_raw = encoded(state) + b"\n"
+        create(self.prefix(self.new_key).with_suffix(".state.json"), self.new_intent_raw)
+        self.event("new-intent-written")
+        if not self.repair_mode:
+            self.job["resource_keys"] = sorted(self.new_key if key == self.old_key else key for key in self.scope)
+            self.job_raw = encoded(self.job) + b"\n"
+            replace(self.job_path, self.job_raw)
+        for path, data in after.items():
+            replace(path, data)
+            self.event("committed-" + path.name)
+        require(all(read(path) == data for path, data in after.items())
+                and self.source_pins() == self.pins and read(self.journal) == self.journal_raw,
+                "binding_commit_verification_failed")
+        self.assert_pending()
+        self.committed_after = after
+        # Same binary reopens the unchanged historical journal only after
+        # every pointer and new intent is committed. Pending resource files
+        # remain closed during provisional startup until the final health receipt.
+        os.close(self.journal_fd)
+        self.lock_fds.remove(self.journal_fd)
+        os.rename(self.pending, self.backup / "owner-upgrade.pending.committed.json")
+        sync(self.owner_directory)
+        sync(self.backup)
+        try:
+            owner_after = self.io.resume(self)
+        except BaseException:
+            # A partial bootstrap may be live; do not kill it or reopen
+            # admission. Startup remains closed if that process exits.
+            create(self.pending, self.pending_raw)
+            raise
+        self.owner_paused = False
+        self.resumed_owner = owner_after
+        self.event("owner-resumed", owner_after=owner_after)
+        require(all(read(path) == data for path, data in after.items()) and self.source_pins() == self.pins,
+                "binding_changed_during_owner_resume")
+
+    def release_admission(self):
+        self.admission_release_started = True
+        if not self.repair_mode:
+            require(read(self.job_path) == self.job_raw, "foreign_job_before_release")
+            self.job_path.unlink()
+            sync(self.job_path.parent)
+        for path in self.owned_pending:
+            require(read(path) == (self.id + "\n").encode(), "foreign_pending_before_release")
+            path.unlink()
+        sync(self.resources)
+        self.completed = True
+        result = {"schema_version": 1, "kind": "active-app-binding", "status": "completed",
+                  "transaction_id": self.id, "backup": str(self.backup), "old_app_key": self.old_key,
+                  "new_app_key": self.new_key, "owner_binary_unchanged": True,
+                  "other_services_unchanged": True, "credentials_unchanged": True,
+                  "historical_journal_preserved": True, "app_control": "status-only"}
+        if self.repair_mode:
+            result["mode"] = "ready-repair"
+        create(self.backup / "completed.json", encoded(result) + b"\n")
+        return result
 
     def failure(self, error):
         public = {"schema_version": 1, "kind": "active-app-binding",
@@ -1042,6 +1146,12 @@ class AppBinding:
                   "backup": str(self.backup) if self.backup else None,
                   "code": str(error) if isinstance(error, BindingError) else type(error).__name__,
                   "automatic_retry": False, "automatic_rollback": False}
+        if self.provisional_attempted and self.committed_after is not None:
+            public.update(binding_committed=True, admission_released=self.completed)
+            if self.admission_release_started and not self.completed:
+                public.update(status="outcome-unconfirmed", admission_release_uncertain=True)
+            if self.resumed_owner is not None:
+                public["owner_state"] = "resumed"
         if self.completed:
             # The last evidence write can fail after a fully verified commit,
             # managed resume and admission release. Do not claim fences remain

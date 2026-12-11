@@ -39,6 +39,9 @@ class FakeIO:
         self.dependency_calls = []
         self.engine_id = "fixture-engine"
         self.image_id = "sha256:" + "e" * 64
+        self.app_health = "healthy"
+        self.app_started_at = "2026-12-12T02:14:15.091234567Z"
+        self.app_restart_count = 0
 
     def owner(self, transaction):
         if self.paused:
@@ -71,9 +74,13 @@ class FakeIO:
         labels = copy.deepcopy(old["labels"])
         if new:
             labels["org.opencontainers.image.revision"] = transaction.request["commit"]
+        health = self.app_health if new else "healthy"
         return {"Id": container_id, "Image": self.image_id if new else old["image_id"],
-                "Config": {"Labels": labels, "Env": ["APP_VERSION=" + transaction.request["version"], "BRANCH=prod"]},
-                "State": {"Running": True, "Restarting": False, "Health": {"Status": "healthy"}},
+                "Config": {"Labels": labels, "Env": ["APP_VERSION=" + transaction.request["version"], "BRANCH=prod",
+                                                     "APP_ENV=prod", "STORAGE_BUCKET=shiba-prod"]},
+                "RestartCount": self.app_restart_count,
+                "State": {"Running": True, "Restarting": False, "Status": "running",
+                          "StartedAt": self.app_started_at, "Health": {"Status": health}},
                 "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}},
                 "NetworkSettings": {"Ports": {"8090/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8090"}]}},
                 "Mounts": [{"Destination": "/app/data/db/app", "Type": "bind", "RW": True,
@@ -240,6 +247,133 @@ class BindingTests(unittest.TestCase):
         self.assertEqual((self.io.pauses, self.io.resumes), (1, 1))
         self.assertEqual(self.io.dependency_calls, ["ocrsvc", "recognition"])
         self.assertTrue((tx.backup / "completed.json").exists())
+
+    def activate_starting_app(self, tx):
+        self.io.app_health = "starting"
+        observed = {key: value for key, value in self.observed.items() if key != "heartbeat"}
+        return tx.activate_provisional(observed)
+
+    def test_provisional_resume_keeps_guards_until_same_app_healthy(self):
+        tx = self.begin()
+        old_descriptors = json.loads(tx.env_for_deploy({})["SHIBA_SERVICE_CONTROL_ADMISSION_FDS"])
+        provisional = self.activate_starting_app(tx)
+        self.assertEqual(provisional["status"], "provisional")
+        self.assertNotIn("heartbeat", provisional)
+        self.assertFalse(provisional["admission_released"])
+        self.assertEqual((self.io.pauses, self.io.resumes), (1, 1))
+        self.assertTrue(all(path.exists() for path in tx.owned_pending))
+        self.assertFalse(tx.pending.exists())
+        self.assertEqual((tx.backup / "owner-upgrade.pending.committed.json").read_bytes(), tx.pending_raw)
+        self.assertFalse((tx.backup / "completed.json").exists())
+        descriptors = json.loads(tx.env_for_deploy({})["SHIBA_SERVICE_CONTROL_ADMISSION_FDS"])
+        self.assertEqual(set(descriptors), set(B.document(tx.job_path)["resource_keys"]))
+        self.assertEqual(set(tx.pass_fds()), {self.lifecycle, *descriptors.values()})
+        self.assertEqual(set(descriptors) - set(old_descriptors), {tx.new_key})
+        self.assertNotIn(tx.old_key, descriptors)
+        # Simulate the finalize child's verification acquiring SH on its inherited FDs.
+        for fd in descriptors.values():
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        self.io.app_health = "healthy"
+        self.assertEqual(tx.finish(self.observed)["status"], "completed")
+        self.assertEqual(self.io.resumes, 1)
+        self.assertFalse(tx.job_path.exists())
+        self.assertFalse(list(self.locks.glob("*.pending")))
+        self.assertTrue((tx.backup / "app-health-verified.json").exists())
+
+    def test_provisional_health_failure_retains_committed_binding_and_guards(self):
+        tx = self.begin()
+        self.activate_starting_app(tx)
+        with self.assertRaises(B.BindingError) as error:
+            tx.finish(dict(self.observed, heartbeat=503))
+        receipt = error.exception.receipt
+        self.assertEqual(receipt["status"], "pending-preserved")
+        self.assertTrue(receipt["binding_committed"])
+        self.assertFalse(receipt["admission_released"])
+        self.assertEqual(receipt["owner_state"], "resumed")
+        self.assertFalse(tx.pending.exists())
+        self.assertTrue(tx.job_path.exists())
+        self.assertTrue(all(path.exists() for path in tx.owned_pending))
+        config = B.document(self.prod / "owner.json")
+        self.assertEqual(config["services"]["app"]["docker"]["targets"][0]["id"], self.observed["container_id"])
+        self.io.app_health = "healthy"
+        with self.assertRaises(B.BindingError):
+            tx.finish(self.observed)
+        self.assertTrue(all(path.exists() for path in tx.owned_pending))
+
+    def test_provisional_persistence_runs_only_after_verified_health_under_exclusive_fences(self):
+        tx = self.begin()
+        self.activate_starting_app(tx)
+        self.io.app_health = "healthy"
+        checks = []
+
+        def persist():
+            self.assertTrue((tx.backup / "app-health-verified.json").exists())
+            self.assertFalse((tx.backup / "app-persistence-verified.json").exists())
+            self.assertTrue(tx.job_path.exists())
+            self.assertTrue(all(path.exists() for path in tx.owned_pending))
+            descriptors = json.loads(tx.env_for_deploy({})["SHIBA_SERVICE_CONTROL_ADMISSION_FDS"])
+            for key in descriptors:
+                probe = os.open(tx.prefix(key).with_suffix(".lock"), os.O_RDWR)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                finally:
+                    os.close(probe)
+            checks.append("verified")
+
+        self.assertEqual(tx.finish(self.observed, persist=persist)["status"], "completed")
+        self.assertEqual(checks, ["verified"])
+        self.assertTrue((tx.backup / "app-persistence-verified.json").exists())
+        self.assertFalse(tx.job_path.exists())
+
+    def test_provisional_changes_during_persistence_do_not_release_fences(self):
+        tx = self.begin()
+        self.activate_starting_app(tx)
+        self.io.app_health = "healthy"
+
+        def persist():
+            self.io.app_restart_count += 1
+
+        with self.assertRaises(B.BindingError) as error:
+            tx.finish(self.observed, persist=persist)
+        self.assertEqual(error.exception.receipt["code"], "provisional_app_process_changed")
+        self.assertTrue(tx.job_path.exists())
+        self.assertTrue(all(path.exists() for path in tx.owned_pending))
+
+    def test_provisional_restart_within_same_container_cannot_complete(self):
+        tx = self.begin()
+        self.activate_starting_app(tx)
+        self.io.app_health = "healthy"
+        self.io.app_started_at = "2026-12-12T02:15:00Z"
+        self.io.app_restart_count = 1
+        with self.assertRaises(B.BindingError) as error:
+            tx.finish(self.observed)
+        self.assertEqual(error.exception.receipt["code"], "provisional_app_process_changed")
+        self.assertTrue(all(path.exists() for path in tx.owned_pending))
+
+    def test_provisional_rebind_drift_cannot_complete(self):
+        tx = self.begin()
+        self.activate_starting_app(tx)
+        installed = B.document(self.prod / "installation.json")
+        installed["owner_config_sha256"] = "0" * 64
+        store(self.prod / "installation.json", installed)
+        self.io.app_health = "healthy"
+        with self.assertRaises(B.BindingError) as error:
+            tx.finish(self.observed)
+        self.assertEqual(error.exception.receipt["code"], "provisional_binding_changed")
+        self.assertTrue(all(path.exists() for path in tx.owned_pending))
+
+    def test_provisional_resume_uncertain_keeps_startup_guard(self):
+        tx = self.begin()
+        self.io.fault = "resume"
+        with self.assertRaises(B.BindingError) as error:
+            self.activate_starting_app(tx)
+        self.assertFalse(error.exception.receipt["admission_released"])
+        self.assertTrue(tx.pending.exists())
+        self.assertTrue(tx.job_path.exists())
+        self.assertTrue(all(path.exists() for path in tx.owned_pending))
+        with self.assertRaises(B.BindingError):
+            self.activate_starting_app(tx)
 
     def test_nested_old_lease_is_exact_and_lifecycle_ex_is_never_downgraded(self):
         tx = self.begin()

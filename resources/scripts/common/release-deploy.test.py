@@ -156,6 +156,42 @@ class Deployment(unittest.TestCase):
                  patch.object(runner, 'image_identity', return_value=self.container['Image']), self.assertRaises(ValueError):
                 runner.final_identity(self.request, self.container['Image'], self.root)
 
+    def test_static_candidate_has_no_health_claim_and_final_verification_pins_container(self):
+        self.container['Id'] = '1' * 64
+        self.container['State']['Health']['Status'] = 'starting'
+        image_id = self.container['Image']
+        with patch.object(runner, 'containers', return_value=[self.container]), \
+             patch.object(runner, 'image_identity', return_value=image_id), \
+             patch.object(runner.urllib.request, 'urlopen') as heartbeat:
+            observed = runner.final_identity(self.request, image_id, self.root, require_health=False)
+            self.assertEqual(observed['container_id'], self.container['Id'])
+            self.assertNotIn('heartbeat', observed)
+            self.container['State']['Health']['Status'] = 'healthy'
+            with self.assertRaisesRegex(ValueError, 'container changed'):
+                runner.final_identity(self.request, image_id, self.root, expected_container='2' * 64)
+            heartbeat.assert_not_called()
+
+    def test_phase_opt_in_reads_only_regular_exact_signed_source_marker(self):
+        path = runner.DEPLOY_CONTRACT_PATH
+        entry = f"100644 blob {'7' * 40}\t{path}"
+        with patch.object(runner.control, 'git', return_value='') as git, patch.object(runner.subprocess, 'run') as show:
+            self.assertFalse(runner.uses_owner_startup_contract(self.root, self.commit))
+            git.assert_called_once_with(self.root, 'ls-tree', self.commit, '--', path)
+            show.assert_not_called()
+            git.return_value = entry.replace('100644', '120000')
+            with self.assertRaisesRegex(ValueError, 'invalid signed deployment contract'):
+                runner.uses_owner_startup_contract(self.root, self.commit)
+            git.return_value = entry
+            marker = (runner.OWNER_STARTUP_CONTRACT + '\n').encode()
+            show.return_value = types.SimpleNamespace(returncode=0, stdout=marker)
+            self.assertTrue(runner.uses_owner_startup_contract(self.root, self.commit))
+            show.assert_called_once_with(['git', 'show', f'{self.commit}:{path}'], cwd=self.root,
+                                         capture_output=True, timeout=15)
+            for changed in (marker.rstrip(), marker + b'\n'):
+                show.return_value.stdout = changed
+                with self.assertRaisesRegex(ValueError, 'unsupported signed deployment contract'):
+                    runner.uses_owner_startup_contract(self.root, self.commit)
+
     def execution_patches(self, rc=0, head=None):
         def git(source, *args):
             if args[0] == 'remote':
@@ -180,11 +216,14 @@ class Deployment(unittest.TestCase):
 
     def test_success_receipt_and_duplicate_never_redeploys(self):
         process = self.execution_patches()
-        receipt = self.execute()
+        with patch.dict(runner.os.environ, {'SHIBA_DEPLOY_PHASE': 'finalize', 'SHIBA_DEPLOY_EXPECTED_CONTAINER': 'inherited'}):
+            receipt = self.execute()
         self.assertEqual(runner.control.verify(receipt, self.key)['status'], 'SUCCESS')
         kwargs = process.call_args.kwargs
         self.assertTrue(kwargs['pass_fds'])
         self.assertEqual(kwargs['env']['SHIBA_EXPECTED_COMMIT'], self.commit)
+        self.assertNotIn('SHIBA_DEPLOY_PHASE', kwargs['env'])
+        self.assertNotIn('SHIBA_DEPLOY_EXPECTED_CONTAINER', kwargs['env'])
         with self.assertRaisesRegex(ValueError, 'already claimed'):
             self.execute('again.json')
         self.assertEqual(process.call_count, 1)
@@ -210,6 +249,191 @@ class Deployment(unittest.TestCase):
         binding.finish.assert_called_once_with({'commit': self.commit, 'digest': self.digest})
         binding.close.assert_called_once_with()
         self.assertEqual(runner.control.verify(receipt, self.key)['app_binding']['state'], 'committed')
+
+    def phased_execution(self):
+        process = self.execution_patches()
+        self.container['Image'] = 'sha256:' + '2' * 64
+        opted_in = patch.object(runner, 'uses_owner_startup_contract', return_value=True)
+        opted_in.start()
+        self.addCleanup(opted_in.stop)
+        binding = Mock()
+        binding.env_for_deploy.side_effect = [
+            {"SHIBA_TEST_LEASE": "before"}, {"SHIBA_TEST_LEASE": "provisional"}, {"SHIBA_TEST_LEASE": "confirmed"},
+        ]
+        binding.pass_fds.side_effect = [(123, 456), (123, 789), (123, 789)]
+        binding.activate_provisional.return_value = {'state': 'app-awaiting-health'}
+        def finish(observed, *, persist):
+            persist()
+            return {'state': 'committed'}
+        binding.finish.side_effect = finish
+        self.binding_begin.return_value = binding
+        candidate = {'container_id': '1' * 64, 'image_id': self.image['Id'], 'commit': self.commit,
+                     'digest': self.digest, 'compose_project': runner.PROJECT, 'version': self.request['version']}
+        observed = dict(candidate, heartbeat=200)
+        runner.final_identity.side_effect = [candidate, observed]
+        return process, binding, candidate, observed
+
+    def test_phases_hold_locks_publish_provisional_claim_and_finish_exact_candidate(self):
+        process, binding, candidate, observed = self.phased_execution()
+        state = runner.control.State(self.root / 'state')
+
+        def deploy(command, **kwargs):
+            claim = runner.control.verify(state.read(self.commit), self.key)
+            phase = kwargs['env']['SHIBA_DEPLOY_PHASE']
+            self.assertEqual(claim['deployment_phase'], phase)
+            self.assertEqual(claim['status'], 'CLAIMED')
+            self.assertEqual(command[-1], self.request['image'])
+            for path in (self.root / 'data/locks/prod.lock', self.root / 'state/promotion.lock'):
+                fd = os.open(path, os.O_RDWR)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        runner.fcntl.flock(fd, runner.fcntl.LOCK_EX | runner.fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
+            if phase == 'bootstrap':
+                self.assertEqual(kwargs['pass_fds'], (123, 456))
+                self.assertEqual(kwargs['env']['SHIBA_TEST_LEASE'], 'before')
+                self.assertNotIn('SHIBA_DEPLOY_EXPECTED_CONTAINER', kwargs['env'])
+                binding.activate_provisional.assert_not_called()
+            else:
+                self.assertEqual(kwargs['pass_fds'], (123, 789))
+                self.assertEqual(kwargs['env']['SHIBA_TEST_LEASE'], 'provisional' if phase == 'finalize' else 'confirmed')
+                self.assertEqual(kwargs['env']['SHIBA_DEPLOY_EXPECTED_CONTAINER'], candidate['container_id'])
+                self.assertEqual(claim['bootstrap_candidate'], candidate)
+                self.assertEqual(claim['provisional_app_binding']['state'], 'app-awaiting-health')
+                binding.activate_provisional.assert_called_once_with(candidate)
+                if phase == 'finalize':
+                    binding.finish.assert_not_called()
+                else:
+                    self.assertEqual(phase, 'commit')
+                    self.assertEqual(binding.finish.call_args.args, (observed,))
+            return types.SimpleNamespace(returncode=0)
+
+        process.side_effect = deploy
+        result = runner.control.verify(self.execute(), self.key)
+        self.assertEqual(result['status'], 'SUCCESS')
+        self.assertEqual(result['deployment_phase'], 'complete')
+        self.assertEqual(result['observed'], observed)
+        self.assertEqual([call.kwargs for call in runner.final_identity.call_args_list],
+                         [{'require_health': False}, {'expected_container': candidate['container_id']}])
+        binding.finish.assert_called_once()
+        self.assertEqual(binding.finish.call_args.args, (observed,))
+        binding.close.assert_called_once_with()
+        self.assertEqual(process.call_count, 3)
+
+    def test_failed_finalize_keeps_signed_provisional_evidence_and_stops(self):
+        process, binding, candidate, _ = self.phased_execution()
+        process.side_effect = [types.SimpleNamespace(returncode=0), types.SimpleNamespace(returncode=1)]
+        with self.assertRaisesRegex(ValueError, 'no automatic rollback'):
+            self.execute()
+        signed = json.loads((self.root / 'receipt.json').read_bytes())
+        result = runner.control.verify(signed, self.key)
+        self.assertEqual(result['status'], 'FAILED')
+        self.assertEqual(result['deployment_phase'], 'finalize')
+        self.assertEqual(result['bootstrap_candidate'], candidate)
+        self.assertIn('provisional_app_binding', result)
+        self.assertNotIn('observed', result)
+        binding.finish.assert_not_called()
+        binding.close.assert_called_once_with()
+        with self.assertRaisesRegex(ValueError, 'already claimed'):
+            self.execute('replay.json')
+        self.assertEqual(process.call_count, 2)
+
+    def test_opted_in_source_cannot_deploy_without_a_managed_binding(self):
+        process, _, _, _ = self.phased_execution()
+        self.binding_begin.return_value = None
+        with self.assertRaisesRegex(ValueError, 'requires managed App binding'):
+            self.execute()
+        process.assert_not_called()
+        self.assertFalse(list((self.root / 'state').glob('*.json')))
+
+    def test_already_active_phased_image_never_pauses_owner_or_claims(self):
+        process, _, _, _ = self.phased_execution()
+        self.container['Image'] = self.image['Id']
+        with self.assertRaisesRegex(ValueError, 'already active'):
+            self.execute()
+        self.binding_begin.assert_not_called()
+        process.assert_not_called()
+        self.assertFalse(list((self.root / 'state').glob('*.json')))
+
+    def test_unchanged_bootstrap_container_never_binds_or_finalizes(self):
+        process, binding, candidate, _ = self.phased_execution()
+        self.container['Id'] = candidate['container_id']
+        with self.assertRaisesRegex(ValueError, 'did not replace the previous App container'):
+            self.execute()
+        signed = json.loads((self.root / 'receipt.json').read_bytes())
+        result = runner.control.verify(signed, self.key)
+        self.assertEqual(result['status'], 'FAILED')
+        self.assertEqual(result['bootstrap_candidate'], candidate)
+        binding.activate_provisional.assert_not_called()
+        process.assert_called_once()
+
+    def test_failed_provisional_rollback_review_binds_prior_runtime_backup_migration_and_writer(self):
+        self.image['Id'] = 'sha256:' + '3' * 64
+        process, binding, candidate, _ = self.phased_execution()
+        previous_id = '2' * 64
+        self.container['Id'] = previous_id
+        binding.activate_provisional.return_value = {
+            'kind': 'active-app-binding', 'status': 'provisional', 'transaction_id': '4' * 32,
+            'binding_committed': True, 'admission_released': False, 'container_id': candidate['container_id'],
+            'image_id': candidate['image_id'],
+        }
+        backup_path = self.root / 'data/backups/prod-predeploy/prod-predeploy-20261212-112233.db'
+        backup_path.parent.mkdir(parents=True)
+
+        def deploy(_command, **kwargs):
+            if kwargs['env']['SHIBA_DEPLOY_PHASE'] == 'bootstrap':
+                backup_path.write_bytes(b'synthetic exported snapshot')
+                return types.SimpleNamespace(returncode=0)
+            return types.SimpleNamespace(returncode=1)
+
+        process.side_effect = deploy
+        with self.assertRaisesRegex(ValueError, 'no automatic rollback'):
+            self.execute()
+        failed = json.loads((self.root / 'receipt.json').read_bytes())
+        previous = {'schema_version': 1, 'kind': 'runtime-deployment', 'product': self.product,
+                    'status': 'SUCCESS', 'automatic_rollback': False, 'commit': '8' * 40, 'digest': 'sha256:' + '8' * 64,
+                    'version': '1.0.31', 'finished_at': (self.now - dt.timedelta(minutes=1)).isoformat()}
+        previous['observed'] = {name: previous[name] for name in ('commit', 'digest', 'version')}
+        previous['observed'].update(container_id=previous_id, image_id=self.container['Image'],
+                                    compose_project=runner.PROJECT, heartbeat=200)
+        now = dt.datetime.now(dt.timezone.utc)
+        review = {'schema_version': 1, 'kind': runner.ROLLBACK_REVIEW, 'product': self.product,
+                  'authorized_by': 'isolated operator', 'created_at': now.isoformat(),
+                  'expires_at': (now + dt.timedelta(minutes=5)).isoformat(), 'failed_receipt': failed,
+                  'previous_receipt': runner.control.sign(previous, self.key),
+                  'migration': {'disposition': 'prior-image-compatible', 'evidence_sha256': 'a' * 64},
+                  'writer': {'engine_id': 'fake-engine', 'container_id': candidate['container_id'],
+                             'status': 'exclusive-candidate', 'evidence_sha256': 'b' * 64},
+                  'backup': {'path': str(backup_path), 'sha256': hashlib.sha256(backup_path.read_bytes()).hexdigest(),
+                             'verification_evidence_sha256': 'c' * 64}}
+        key_file, request_file, output_file = [self.root / name for name in ('key', 'review.json', 'qualification.json')]
+        key_file.write_bytes(self.key)
+        request_file.write_bytes(runner.gate.canonical(runner.control.sign(review, self.key)))
+        with patch.object(runner.sys, 'argv', ['release-deploy.py', 'qualify-rollback', '--request', str(request_file),
+                                               '--key-file', str(key_file), '--output', str(output_file)]):
+            self.assertEqual(runner.main(), 0)
+        result = runner.control.verify(json.loads(output_file.read_bytes()), self.key)
+        self.assertEqual(result['status'], 'REVIEW_QUALIFIED')
+        self.assertFalse(result['runtime_changed'])
+        self.assertEqual(result['previous'], previous['observed'])
+        self.assertEqual(result['candidate'], candidate)
+        self.assertEqual(result['transaction_id'], '4' * 32)
+        cases = [('migration', 'disposition', 'incompatible', 'migration compatibility'),
+                 ('writer', 'status', 'unknown', 'exclusive writer'),
+                 ('writer', 'engine_id', 'foreign-docker', 'exclusive writer')]
+        for section, field, value, reason in cases:
+            wrong = copy.deepcopy(review)
+            wrong[section][field] = value
+            with self.subTest(section=section, field=field), self.assertRaisesRegex(ValueError, reason):
+                runner.qualify_provisional_rollback(runner.control.sign(wrong, self.key), self.key, now)
+        with self.assertRaisesRegex(ValueError, 'expired phased rollback review'):
+            runner.qualify_provisional_rollback(runner.control.sign(review, self.key), self.key, now + dt.timedelta(minutes=5))
+        backup_path.write_bytes(b'changed snapshot')
+        with self.assertRaisesRegex(ValueError, 'reviewed rollback backup changed'):
+            runner.qualify_provisional_rollback(runner.control.sign(review, self.key), self.key, now)
+        self.assertEqual(runner.control.State(self.root / 'state').read(self.commit), failed)
+        self.assertEqual(process.call_count, 2)
 
     def test_native_handoff_failure_cannot_issue_success_or_redeploy(self):
         process = self.execution_patches()

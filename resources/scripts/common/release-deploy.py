@@ -27,6 +27,9 @@ gate, require = control.gate, control.require
 PROJECT = "shiba-goditch-prod"
 DB_DESTINATION = "/app/data/db/app"
 SHA256 = re.compile(r"[0-9a-f]{64}")
+DEPLOY_CONTRACT_PATH = "scripts/prod-deploy-contract"
+OWNER_STARTUP_CONTRACT = "owner-startup-verification-v1"
+ROLLBACK_REVIEW = "app-provisional-rollback-review"
 
 
 def failed_recovery_identity(request, key):
@@ -64,7 +67,106 @@ def failed_recovery_identity(request, key):
             "failed deployment lacks exact original identities")
     require(failed.get("new_backup_and_migration_files") == [] and failed.get("automatic_rollback") is False,
             "failed deployment has mutation evidence requiring manual reconciliation")
+    require("bootstrap_candidate" not in failed and "provisional_app_binding" not in failed,
+            "failed phased deployment requires reconciliation of the provisional App binding")
     return failed
+
+
+def qualify_rollback_backup(failed, backup):
+    require(isinstance(backup, dict) and set(backup) == {"path", "sha256", "verification_evidence_sha256"}
+            and all(isinstance(backup.get(name), str) and SHA256.fullmatch(backup[name])
+                    for name in ("sha256", "verification_evidence_sha256")), "missing reviewed rollback backup evidence")
+    saved = failed.get("new_backup_and_migration_files")
+    root = Path(failed.get("backup_directory", ""))
+    path = Path(backup["path"])
+    require(isinstance(saved, list) and backup["path"] in saved and root.is_absolute()
+            and root.parts[-3:] == ("data", "backups", "prod-predeploy") and root.resolve(strict=True) == root
+            and path.parent == root and str(path) == backup["path"]
+            and re.fullmatch(r"(?:prod-predeploy|migration)-[0-9]{8}-[0-9]{6}\.db", path.name),
+            "rollback backup is not an exact exported predeploy snapshot from this attempt")
+    # The owner has already exported and verified this inactive snapshot. Read
+    # its bytes only to bind the signed review to the preserved artifact.
+    digest = hashlib.sha256()
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as snapshot:
+            before = os.fstat(snapshot.fileno())
+            require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size > 0,
+                    "rollback backup is not a nonempty regular snapshot")
+            while block := snapshot.read(1024 * 1024):
+                digest.update(block)
+            after = os.fstat(snapshot.fileno())
+            named = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            versions = {(info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size,
+                         info.st_mtime_ns, info.st_ctime_ns) for info in (before, after, named)}
+            require(len(versions) == 1 and digest.hexdigest() == backup["sha256"],
+                    "reviewed rollback backup changed")
+    finally:
+        os.close(directory)
+
+
+def qualify_provisional_rollback(signed, key, now):
+    """Validate the signed review and snapshot bytes without rechecking the live writer."""
+    review = control.verify(signed, key)
+    require(isinstance(review, dict) and set(review) == {"schema_version", "kind", "product", "created_at", "expires_at",
+            "authorized_by", "failed_receipt", "previous_receipt", "migration", "writer", "backup"}
+            and type(review["schema_version"]) is int and review["schema_version"] == 1
+            and review["kind"] == ROLLBACK_REVIEW and review["product"] == gate.PRODUCT,
+            "wrong phased rollback review authorization")
+    author = review["authorized_by"]
+    require(isinstance(author, str) and author == author.strip() and 0 < len(author) <= 256 and author.isprintable(),
+            "missing phased rollback reviewer")
+    issued, expires = gate.timestamp(review["created_at"]), gate.timestamp(review["expires_at"])
+    require(issued <= now < expires and 0 < (expires - issued).total_seconds() <= 900, "expired phased rollback review")
+    failed = control.verify(review["failed_receipt"], key)
+    previous = control.verify(review["previous_receipt"], key)
+    require(all(receipt.get("schema_version") == 1 and receipt.get("kind") == "runtime-deployment"
+                and receipt.get("status") == status and receipt.get("product") == gate.PRODUCT
+                and receipt.get("automatic_rollback") is False
+                and gate.SHA.fullmatch(receipt.get("commit", "")) and gate.DIGEST.fullmatch(receipt.get("digest", ""))
+                and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", receipt.get("version", ""))
+                for receipt, status in ((failed, "FAILED"), (previous, "SUCCESS"))),
+            "signed failed and prior successful App receipts required")
+    require(failed.get("deployment_contract") == OWNER_STARTUP_CONTRACT and failed.get("deployment_phase") == "finalize"
+            and failed.get("mutation_may_have_started") is True and not failed.get("observed")
+            and failed["commit"] != previous["commit"] and failed["digest"] != previous["digest"],
+            "rollback review only covers a failed provisional health phase before persistence")
+    require(gate.timestamp(previous["finished_at"]) <= gate.timestamp(failed["started_at"])
+            <= gate.timestamp(failed["finished_at"]) <= issued, "rollback receipts are out of order")
+    prior = previous.get("observed", {})
+    candidate = failed.get("bootstrap_candidate", {})
+    for identity, receipt in ((prior, previous), (candidate, failed)):
+        require(isinstance(identity, dict) and identity.get("compose_project") == PROJECT
+                and SHA256.fullmatch(identity.get("container_id", "")) and gate.DIGEST.fullmatch(identity.get("image_id", ""))
+                and all(identity.get(name) == receipt[name] for name in ("commit", "version", "digest")),
+                "rollback identities differ from their signed receipts")
+    require(prior.get("heartbeat") == 200 and "heartbeat" not in candidate
+            and prior["container_id"] == failed.get("previous_container_id")
+            and prior["image_id"] == failed.get("previous_image_id")
+            and prior["container_id"] != candidate["container_id"], "original App is not the exact prior healthy runtime")
+    binding = failed.get("provisional_app_binding", {})
+    require(isinstance(binding, dict) and binding.get("kind") == "active-app-binding" and binding.get("status") == "provisional"
+            and binding.get("binding_committed") is True and binding.get("admission_released") is False
+            and re.fullmatch(r"[0-9a-f]{32}", binding.get("transaction_id", ""))
+            and all(binding.get(name) == candidate[name] for name in ("container_id", "image_id")),
+            "rollback requires a preserved exact provisional App binding")
+    migration = review["migration"]
+    require(isinstance(migration, dict) and set(migration) == {"disposition", "evidence_sha256"}
+            and migration["disposition"] == "prior-image-compatible"
+            and SHA256.fullmatch(migration.get("evidence_sha256", "")), "migration compatibility with the prior App is unproven")
+    writer = review["writer"]
+    require(isinstance(writer, dict) and set(writer) == {"engine_id", "container_id", "status", "evidence_sha256"}
+            and writer["status"] == "exclusive-candidate" and writer["container_id"] == candidate["container_id"]
+            and isinstance(writer["engine_id"], str) and writer["engine_id"] and writer["engine_id"] == failed.get("target_engine_id")
+            and SHA256.fullmatch(writer.get("evidence_sha256", "")), "exclusive writer for the exact failed candidate is unproven")
+    qualify_rollback_backup(failed, review["backup"])
+    return {"schema_version": 1, "kind": "app-provisional-rollback-qualification", "product": gate.PRODUCT,
+            "status": "REVIEW_QUALIFIED", "runtime_changed": False, "automatic_rollback": False,
+            "transaction_id": binding["transaction_id"], "review_sha256": hashlib.sha256(gate.canonical(signed)).hexdigest(),
+            "previous": prior, "candidate": candidate, "backup": review["backup"], "qualified_at": now.isoformat(),
+            "reviewed_migration": migration, "reviewed_writer": writer,
+            "follow_up": "Recheck the signed scope at a separately authorized native rollback entry before any mutation"}
 
 
 def request_identity(signed, key, now):
@@ -246,20 +348,56 @@ def no_host_writer(runtime):
         require(executable in docker_owners, "host process has PROD DB tree open")
 
 
-def final_identity(request, image_id, runtime):
+def final_identity(request, image_id, runtime, *, require_health=True, expected_container=None):
     target = target_container(containers(), runtime)
+    if expected_container is not None:
+        require(target["Id"] == expected_container, "runtime container changed after provisional App binding")
     values = environment(target)
     require(target["Image"] == image_id and image_identity(request) == image_id, "runtime image ID/digest mismatch")
     require(values.get("APP_VERSION") == request["version"] and values.get("BRANCH") == "prod", "runtime version mismatch")
-    require(target["State"].get("Health", {}).get("Status") == "healthy", "runtime Docker health is not healthy")
     ports = target["NetworkSettings"]["Ports"].get("8090/tcp")
     require(ports == [{"HostIp": "127.0.0.1", "HostPort": "8090"}], "runtime port mapping mismatch")
-    with urllib.request.urlopen("http://127.0.0.1:8090/api/heartbeat", timeout=5) as response:
-        require(response.status == 200, "runtime heartbeat failed")
-        response.read(65536)
-    return {"container_id": target["Id"], "image_id": image_id, "commit": request["commit"],
-            "version": request["version"], "digest": request["digest"], "compose_project": PROJECT,
-            "database_access": "Docker owner locking domain; host file-owner inventory only", "heartbeat": 200}
+    observed = {"container_id": target["Id"], "image_id": image_id, "commit": request["commit"],
+                "version": request["version"], "digest": request["digest"], "compose_project": PROJECT,
+                "database_access": "Docker owner locking domain; host file-owner inventory only"}
+    if require_health:
+        require(target["State"].get("Health", {}).get("Status") == "healthy", "runtime Docker health is not healthy")
+        with urllib.request.urlopen("http://127.0.0.1:8090/api/heartbeat", timeout=5) as response:
+            require(response.status == 200, "runtime heartbeat failed")
+            response.read(65536)
+        observed["heartbeat"] = 200
+    return observed
+
+
+def uses_owner_startup_contract(source, commit):
+    entry = control.git(source, "ls-tree", commit, "--", DEPLOY_CONTRACT_PATH)
+    if not entry:
+        return False
+    require(re.fullmatch(r"100644 blob [0-9a-f]{40}\t" + re.escape(DEPLOY_CONTRACT_PATH), entry),
+            "invalid signed deployment contract in source tree")
+    marker = subprocess.run(["git", "show", f"{commit}:{DEPLOY_CONTRACT_PATH}"], cwd=source,
+                            capture_output=True, timeout=15)
+    require(marker.returncode == 0 and marker.stdout == (OWNER_STARTUP_CONTRACT + "\n").encode(),
+            "unsupported signed deployment contract")
+    return True
+
+
+def deploy_command(request, source, env, inherited, timeout=1800):
+    result = subprocess.run(["bash", "scripts/deploy.sh", "prod", "deploy", request["image"]],
+                            cwd=source, env=env, pass_fds=inherited, timeout=timeout)
+    require(result.returncode == 0, "controlled deploy failed; no automatic rollback")
+
+
+def wait_final_identity(request, image_id, runtime):
+    # Bounded read-only retries allow the legacy image HEALTHCHECK to settle.
+    deadline = time.monotonic() + 90
+    while True:
+        try:
+            return final_identity(request, image_id, runtime)
+        except (gate.InvalidEvidence, OSError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(3)
 
 
 def begin_app_binding(request, runtime, lifecycle_fd):
@@ -278,6 +416,7 @@ def execute(signed, key, source, runtime, state, engine_id, now, output):
     require(control.git(source, "remote", "get-url", "origin") == control.REMOTE, "deployment source remote mismatch")
     require(control.git(source, "rev-parse", "HEAD") == request["commit"]
             and not control.git(source, "status", "--porcelain"), "deployment source checkout mismatch or dirty")
+    startup_contract = uses_owner_startup_contract(source, request["commit"])
     require(run(["docker", "info", "--format", "{{.ID}}"] ) == engine_id and engine_id, "Docker engine identity mismatch")
     lock_dir = runtime / "data/locks"
     lock_dir.mkdir(parents=True, exist_ok=True)
@@ -322,6 +461,8 @@ def execute(signed, key, source, runtime, state, engine_id, now, output):
             previous = missing_runtime(containers(), runtime) if rebuilding else target_container(containers(), runtime)
             no_host_writer(runtime)
             image_id = image_identity(request)
+            if startup_contract:
+                require(previous["Image"] != image_id, "phased deployment candidate is already active; reconcile before deployment")
             if recovering:
                 require(previous["Id"] == failed["previous_container_id"]
                         and previous["Image"] == failed["previous_image_id"]
@@ -334,6 +475,7 @@ def execute(signed, key, source, runtime, state, engine_id, now, output):
             # hands only the App Docker identity to the installed native owner.
             # Legacy installations without global admission return None.
             binding = begin_app_binding(request, runtime, fd)
+            require(not startup_contract or binding is not None, "owner startup deployment contract requires managed App binding")
             request_identity(signed, key, dt.datetime.now(dt.timezone.utc))
             record = {"schema_version": 1, "kind": "runtime-deployment", "product": gate.PRODUCT,
                       "status": "CLAIMED", "request_sha256": hashlib.sha256(gate.canonical(signed)).hexdigest(),
@@ -351,31 +493,52 @@ def execute(signed, key, source, runtime, state, engine_id, now, output):
                 record.update(mode=request["mode"], target_engine_id=engine_id,
                               original_deployment_sha256=hashlib.sha256(gate.canonical(state.read(request["commit"]))).hexdigest(),
                               prod_build=request["prod_build"], state_key=state_key)
+            if startup_contract:
+                record.update(deployment_contract=OWNER_STARTUP_CONTRACT, deployment_phase="bootstrap", target_engine_id=engine_id)
             state.write(state_key, control.sign(record, key))
             try:
-                env = {k: v for k, v in os.environ.items() if not k.startswith(("RELEASE_", "RECEIPT_", "APPROVAL_", "JENKINS_API_"))}
+                env = {k: v for k, v in os.environ.items()
+                       if not k.startswith(("RELEASE_", "RECEIPT_", "APPROVAL_", "JENKINS_API_"))
+                       and k not in {"SHIBA_DEPLOY_PHASE", "SHIBA_DEPLOY_EXPECTED_CONTAINER"}}
                 env.update(SHIBA_CONTROLLED_DEPLOY="true", SHIBA_RUNTIME_ROOT=str(runtime),
                            SHIBA_EXPECTED_COMMIT=request["commit"], SHIBA_EXPECTED_VERSION=request["version"],
                            SHIBA_LIFECYCLE_LOCK_FD=str(fd), PYTHONDONTWRITEBYTECODE="1")
+                deploy_env = env
                 inherited = (fd,)
                 if binding is not None:
-                    env = binding.env_for_deploy(env)
+                    deploy_env = binding.env_for_deploy(env)
                     inherited = binding.pass_fds()
-                result = subprocess.run(["bash", "scripts/deploy.sh", "prod", "deploy", request["image"]],
-                                        cwd=source, env=env, pass_fds=inherited, timeout=1800)
-                require(result.returncode == 0, "controlled deploy failed; no automatic rollback")
-                # Bounded read-only retries allow the image HEALTHCHECK to settle.
-                deadline = time.monotonic() + 90
-                while True:
-                    try:
-                        observed = final_identity(request, image_id, runtime)
-                        break
-                    except (gate.InvalidEvidence, OSError):
-                        if time.monotonic() >= deadline:
-                            raise
-                        time.sleep(3)
-                if binding is not None:
-                    record["app_binding"] = binding.finish(observed)
+                if startup_contract:
+                    deadline = time.monotonic() + 1800
+                    deploy_command(request, source, dict(deploy_env, SHIBA_DEPLOY_PHASE="bootstrap"), inherited)
+                    record["deployment_phase"] = "verify-bootstrap"
+                    candidate = final_identity(request, image_id, runtime, require_health=False)
+                    container_id = candidate["container_id"]
+                    require(SHA256.fullmatch(container_id), "bootstrap requires an exact candidate container ID")
+                    record["bootstrap_candidate"] = candidate
+                    require(container_id != previous["Id"], "bootstrap did not replace the previous App container")
+                    record["deployment_phase"] = "activate-provisional"
+                    state.write(state_key, control.sign(record, key))
+                    record["provisional_app_binding"] = binding.activate_provisional(candidate)
+
+                    def complete_phase(phase):
+                        record["deployment_phase"] = phase
+                        state.write(state_key, control.sign(record, key))
+                        remaining = deadline - time.monotonic()
+                        require(remaining > 0, "controlled deploy exceeded the phase deadline; no automatic rollback")
+                        phase_env = dict(binding.env_for_deploy(env), SHIBA_DEPLOY_PHASE=phase,
+                                         SHIBA_DEPLOY_EXPECTED_CONTAINER=container_id)
+                        deploy_command(request, source, phase_env, binding.pass_fds(), timeout=remaining)
+
+                    complete_phase("finalize")
+                    observed = final_identity(request, image_id, runtime, expected_container=container_id)
+                    record["app_binding"] = binding.finish(observed, persist=lambda: complete_phase("commit"))
+                    record["deployment_phase"] = "complete"
+                else:
+                    deploy_command(request, source, deploy_env, inherited)
+                    observed = wait_final_identity(request, image_id, runtime)
+                    if binding is not None:
+                        record["app_binding"] = binding.finish(observed)
                 record.update(status="SUCCESS", observed=observed)
             except BaseException as error:
                 record.update(status="FAILED", mutation_may_have_started=True,
@@ -401,7 +564,7 @@ def execute(signed, key, source, runtime, state, engine_id, now, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["inspect", "deploy"])
+    parser.add_argument("command", choices=["inspect", "deploy", "qualify-rollback"])
     parser.add_argument("--request", type=Path, required=True)
     parser.add_argument("--key-file", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -415,6 +578,10 @@ def main():
         if args.command == "inspect":
             with args.output.open("xb") as output:
                 output.write(gate.canonical(request_identity(signed, key, now)))
+        elif args.command == "qualify-rollback":
+            qualification = qualify_provisional_rollback(signed, key, now)
+            with args.output.open("xb") as output:
+                output.write(gate.canonical(control.sign(qualification, key)))
         else:
             execute(signed, key, args.source, args.runtime_root, control.State(args.state_directory),
                     args.docker_engine_id, now, args.output)
