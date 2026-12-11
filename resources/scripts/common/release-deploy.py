@@ -30,6 +30,9 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 DEPLOY_CONTRACT_PATH = "scripts/prod-deploy-contract"
 OWNER_STARTUP_CONTRACT = "owner-startup-verification-v1"
 ROLLBACK_REVIEW = "app-provisional-rollback-review"
+ROLLBACK_EXECUTION = "app-provisional-rollback"
+APP_ADMISSION_ENV = {"SHIBA_SERVICE_CONTROL_ADMISSION_FILE", "SHIBA_SERVICE_CONTROL_ADMISSION_FDS", "SHIBA_SERVICE_CONTROL_JOB_ID",
+                     "SHIBA_SERVICE_CONTROL_CONSUMER_ID", "SHIBA_SERVICE_CONTROL_REEXEC_CONSUMER"}
 
 
 def failed_recovery_identity(request, key):
@@ -260,12 +263,13 @@ def environment(container):
     return result
 
 
-def target_container(containers, runtime):
+def target_container(containers, runtime, *, require_running=True):
     matches = [c for c in containers if c["Config"].get("Labels", {}).get("com.docker.compose.project") == PROJECT
                and c["Config"]["Labels"].get("com.docker.compose.service") == "app"]
     require(len(matches) == 1, "PROD app owner missing or ambiguous; cold start is not automatic")
     target = matches[0]
-    require(target["State"].get("Running") is True, "PROD app is not running; recovery requires authorization")
+    if require_running:
+        require(target["State"].get("Running") is True, "PROD app is not running; recovery requires authorization")
     values = environment(target)
     require(values.get("APP_ENV") == "prod" and values.get("STORAGE_BUCKET") == "shiba-prod", "wrong runtime environment")
     db = (runtime / "data/db/app").resolve()
@@ -348,8 +352,8 @@ def no_host_writer(runtime):
         require(executable in docker_owners, "host process has PROD DB tree open")
 
 
-def final_identity(request, image_id, runtime, *, require_health=True, expected_container=None):
-    target = target_container(containers(), runtime)
+def final_identity(request, image_id, runtime, *, require_health=True, expected_container=None, require_running=True):
+    target = target_container(containers(), runtime, require_running=require_running)
     if expected_container is not None:
         require(target["Id"] == expected_container, "runtime container changed after provisional App binding")
     values = environment(target)
@@ -400,12 +404,25 @@ def wait_final_identity(request, image_id, runtime):
             time.sleep(3)
 
 
-def begin_app_binding(request, runtime, lifecycle_fd):
+def app_binding_class():
     spec = importlib.util.spec_from_file_location(
         "app_binding", Path(__file__).with_name("release-app-binding.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.AppBinding.begin(request, runtime, lifecycle_fd)
+    return module.AppBinding
+
+
+def begin_app_binding(request, runtime, lifecycle_fd):
+    return app_binding_class().begin(request, runtime, lifecycle_fd)
+
+
+def owner_env(request, runtime, fd):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("RELEASE_", "RECEIPT_", "APPROVAL_", "JENKINS_API_"))
+           and k not in {"SHIBA_DEPLOY_PHASE", "SHIBA_DEPLOY_EXPECTED_CONTAINER", "SHIBA_ROLLBACK_SOURCE_COMMIT"}}
+    return dict(env, SHIBA_CONTROLLED_DEPLOY="true", SHIBA_RUNTIME_ROOT=str(runtime),
+                SHIBA_EXPECTED_COMMIT=request["commit"], SHIBA_EXPECTED_VERSION=request["version"],
+                SHIBA_LIFECYCLE_LOCK_FD=str(fd), PYTHONDONTWRITEBYTECODE="1")
 
 
 def execute(signed, key, source, runtime, state, engine_id, now, output):
@@ -497,12 +514,7 @@ def execute(signed, key, source, runtime, state, engine_id, now, output):
                 record.update(deployment_contract=OWNER_STARTUP_CONTRACT, deployment_phase="bootstrap", target_engine_id=engine_id)
             state.write(state_key, control.sign(record, key))
             try:
-                env = {k: v for k, v in os.environ.items()
-                       if not k.startswith(("RELEASE_", "RECEIPT_", "APPROVAL_", "JENKINS_API_"))
-                       and k not in {"SHIBA_DEPLOY_PHASE", "SHIBA_DEPLOY_EXPECTED_CONTAINER"}}
-                env.update(SHIBA_CONTROLLED_DEPLOY="true", SHIBA_RUNTIME_ROOT=str(runtime),
-                           SHIBA_EXPECTED_COMMIT=request["commit"], SHIBA_EXPECTED_VERSION=request["version"],
-                           SHIBA_LIFECYCLE_LOCK_FD=str(fd), PYTHONDONTWRITEBYTECODE="1")
+                env = owner_env(request, runtime, fd)
                 deploy_env = env
                 inherited = (fd,)
                 if binding is not None:
@@ -562,9 +574,234 @@ def execute(signed, key, source, runtime, state, engine_id, now, output):
         os.close(fd)
 
 
+def rollback_execution_grant(signed, key, now, runtime, state_root, engine_id, library_revision):
+    grant = control.verify(signed, key)
+    require(set(grant) == {"schema_version", "kind", "product", "created_at", "expires_at", "authorized_by", "operation_id",
+                            "library_revision", "source_commit", "runtime_root", "state_directory", "engine_id", "holder", "owner",
+                            "binding_evidence", "rollback_review", "previous_request"}
+            and type(grant["schema_version"]) is int and grant["schema_version"] == 1
+            and grant["kind"] == ROLLBACK_EXECUTION and grant["product"] == gate.PRODUCT,
+            "wrong signed provisional rollback grant")
+    require(runtime.is_absolute() and runtime.resolve() == runtime and runtime.is_dir()
+            and grant["runtime_root"] == str(runtime) and engine_id and grant["engine_id"] == engine_id
+            and gate.SHA.fullmatch(grant["library_revision"]) and grant["library_revision"] == library_revision
+            and gate.SHA.fullmatch(grant["source_commit"]), "rollback runtime, engine or authorized source mismatch")
+    state_info = state_root.stat()
+    require(state_root.resolve() == state_root and str(state_root) == grant["state_directory"]
+            and stat.S_ISDIR(state_info.st_mode) and stat.S_IMODE(state_info.st_mode) == 0o700
+            and state_info.st_uid == os.getuid(), "rollback claim state differs from the authorization")
+    require(re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", grant["operation_id"])
+            and isinstance(grant["authorized_by"], str) and grant["authorized_by"] == grant["authorized_by"].strip()
+            and 0 < len(grant["authorized_by"]) <= 256 and grant["authorized_by"].isprintable(),
+            "invalid rollback operator or operation identity")
+    issued, expires = gate.timestamp(grant["created_at"]), gate.timestamp(grant["expires_at"])
+    require(issued <= now < expires and 0 < (expires - issued).total_seconds() <= 900, "expired provisional rollback authorization")
+    holder = grant["holder"]
+    require(isinstance(holder, dict) and set(holder) == {"pid", "kernel_path", "binary_sha256", "uid_start"}
+            and type(holder["pid"]) is int and holder["pid"] > 0 and Path(holder["kernel_path"]).is_absolute()
+            and SHA256.fullmatch(holder["binary_sha256"]) and holder["uid_start"].startswith(str(os.getuid()) + " ")
+            and holder["uid_start"].isprintable(), "invalid rollback Owner holder identity")
+    owner, pins = grant["owner"], grant["binding_evidence"]
+    require(isinstance(owner, dict) and set(owner) == {"snapshot_id", "binary_sha256"}
+            and all(SHA256.fullmatch(value) for value in owner.values())
+            and isinstance(pins, dict) and pins and all(SHA256.fullmatch(value) for value in pins.values()),
+            "missing predecessor Owner or exact binding evidence")
+    review = control.verify(grant["rollback_review"], key)
+    require(gate.timestamp(review["created_at"]) <= issued < expires <= gate.timestamp(review["expires_at"]),
+            "execution is not within its signed rollback review")
+    return grant, review, expires
+
+
+def rollback_previous_request(grant, review, key):
+    raw = grant["previous_request"]
+    previous = control.verify(raw, key)
+    previous = request_identity(raw, key, gate.timestamp(previous["created_at"]))
+    receipt = control.verify(review["previous_receipt"], key)
+    require(all(previous[name] == receipt[name] for name in ("commit", "version", "digest"))
+            and receipt.get("request_sha256") == hashlib.sha256(gate.canonical(raw)).hexdigest()
+            and gate.timestamp(previous["created_at"]) <= gate.timestamp(receipt["started_at"]) < gate.timestamp(previous["expires_at"]),
+            "previous image authorization differs from the prior signed successful runtime")
+    return previous
+
+
+def require_rollback_app_ref(runtime, image):
+    # The failed phase ran before persistence; accept only the single line the
+    # prior signed deployment already persisted. Other .env values stay private.
+    fd = os.open(runtime / ".env.prod", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as values:
+        require(stat.S_ISREG(os.fstat(values.fileno()).st_mode), "rollback environment file is not regular")
+        data = values.read(128 * 1024 + 1)
+    require(len(data) <= 128 * 1024, "rollback environment file is too large")
+    entries = [line for line in data.splitlines() if re.match(rb"^[ \t]*(?:export[ \t]+)?APP_IMAGE(?:[ \t]*[=:]|[ \t]*$)", line)]
+    require(entries == [b"APP_IMAGE=" + image.encode()], "prior App image reference has changed or is ambiguous")
+
+
+def rollback_app_writer(runtime, container_id, image_id, *, states):
+    target = target_container(containers(), runtime, require_running=False)
+    actual = target["State"]
+    status = actual.get("Status")
+    require(target["Id"] == container_id and target["Image"] == image_id
+            and status in states and actual.get("Paused") is False
+            and actual.get("Restarting") is (status == "restarting")
+            and (status == "restarting" or actual.get("Running") is (status == "running")),
+            "rollback App identity or writer state has changed")
+    no_host_writer(runtime)
+    return status
+
+
+def execute_provisional_rollback(signed, key, source, runtime, state, engine_id, library_revision, now, output):
+    grant, review, expires = rollback_execution_grant(signed, key, now, runtime, state.root, engine_id, library_revision)
+    require(sys.platform == "darwin", "rollback runner must be the configured macOS owner")
+    require(control.git(source, "remote", "get-url", "origin") == control.REMOTE
+            and control.git(source, "rev-parse", "HEAD") == grant["source_commit"]
+            and not control.git(source, "status", "--porcelain")
+            and uses_owner_startup_contract(source, grant["source_commit"]), "rollback driver source differs from the signed source")
+
+    lock_directory = runtime / "data/locks"
+    require(lock_directory.resolve(strict=True) == lock_directory, "invalid rollback lifecycle lock root")
+    fd = os.open(lock_directory / "prod.lock", os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600,
+                "unsafe rollback lifecycle descriptor")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with state.lock(create_missing=False):
+            checked_at = dt.datetime.now(dt.timezone.utc)
+            qualification = qualify_provisional_rollback(grant["rollback_review"], key, checked_at)
+            prior, failed_app = qualification["previous"], qualification["candidate"]
+            require(failed_app["commit"] == grant["source_commit"]
+                    and qualification["reviewed_writer"]["engine_id"] == engine_id
+                    and Path(qualification["backup"]["path"]).parent == runtime / "data/backups/prod-predeploy",
+                    "rollback incident does not match the signed runtime and driver")
+            for evidence, expected in (("failed_receipt", failed_app), ("previous_receipt", prior)):
+                require(state.exists(expected["commit"])
+                        and gate.canonical(state.read(expected["commit"])) == gate.canonical(review[evidence]),
+                        "rollback source receipts no longer match owner state")
+            transaction_id = qualification["transaction_id"]
+            claim = hashlib.sha256((ROLLBACK_EXECUTION + ":" + transaction_id).encode()).hexdigest()[:40]
+            require(not state.exists(claim), "provisional rollback already claimed; inspect preserved evidence")
+            previous = rollback_previous_request(grant, review, key)
+            require_rollback_app_ref(runtime, previous["image"])
+            previous_image_id = image_identity(previous)
+            require(previous_image_id == prior["image_id"], "exact prior App image is no longer available")
+
+            def check_active_grant():
+                require(dt.datetime.now(dt.timezone.utc) < expires, "provisional rollback authorization expired")
+                require(run(["docker", "info", "--format", "{{.ID}}"]) == engine_id, "rollback Docker engine changed")
+
+            prepared = healthy = None
+            stopped = False
+
+            def assert_writer(expected_cid):
+                target = prepared if prepared is not None else failed_app
+                require(expected_cid is None or expected_cid == target["container_id"], "unexpected rollback writer scope")
+                if prepared is not None:
+                    allowed = {"running"} if expected_cid is not None else {"created"}
+                else:
+                    allowed = {"running", "restarting", "exited"} if expected_cid is not None else {"exited"}
+                return rollback_app_writer(runtime, target["container_id"], target["image_id"], states=allowed)
+
+            check_active_grant()
+            assert_writer(failed_app["container_id"])
+            record = {"schema_version": 1, "kind": ROLLBACK_EXECUTION + "-receipt", "product": gate.PRODUCT,
+                      "status": "CLAIMED", "transaction_id": transaction_id, "operation_id": grant["operation_id"],
+                      "authorized_by": grant["authorized_by"], "source_commit": grant["source_commit"], "library_revision": library_revision,
+                      "grant_sha256": hashlib.sha256(gate.canonical(signed)).hexdigest(), "engine_id": engine_id,
+                      "candidate": failed_app, "previous": prior, "backup": qualification["backup"],
+                      "phase": "restore-binding", "started_at": checked_at.isoformat(), "automatic_rollback": False,
+                      "database_restored": False}
+            state.write(claim, control.sign(record, key))
+
+            def set_phase(phase):
+                record["phase"] = phase
+                state.write(claim, control.sign(record, key))
+
+            def stop_candidate(container_id):
+                nonlocal stopped
+                require(not stopped and container_id == failed_app["container_id"], "rollback stop does not name the exact failed candidate")
+                check_active_grant()
+                require_rollback_app_ref(runtime, previous["image"])
+                candidate_state = assert_writer(container_id)
+                set_phase("stop-failed-candidate")
+                stopped = True
+                if candidate_state != "exited":
+                    run(["docker", "stop", "--time", "70", container_id])
+                assert_writer(None)
+
+            def rollback_phase(phase, container_id, env, inherited):
+                check_active_grant()
+                require_rollback_app_ref(runtime, previous["image"])
+                require(fd in inherited and env.get("SHIBA_SERVICE_CONTROL_JOB_ID") == transaction_id
+                        and env.get("SHIBA_SERVICE_CONTROL_CONSUMER_ID") == "app-lifecycle-prod",
+                        "rollback phase lacks its exact admitted lifecycle lease")
+                set_phase(phase)
+                phase_env = owner_env(previous, runtime, fd)
+                phase_env.update({name: env[name] for name in APP_ADMISSION_ENV if name in env})
+                phase_env.update(SHIBA_DEPLOY_PHASE=phase, SHIBA_DEPLOY_EXPECTED_CONTAINER=container_id,
+                                 SHIBA_ROLLBACK_SOURCE_COMMIT=grant["source_commit"])
+                remaining = (expires - dt.datetime.now(dt.timezone.utc)).total_seconds()
+                require(remaining > 0, "provisional rollback authorization expired")
+                deploy_command(previous, source, phase_env, inherited, timeout=remaining)
+
+            def prepare_previous(env, inherited):
+                nonlocal prepared
+                require(stopped and prepared is None, "rollback prepare is not once after candidate stop")
+                assert_writer(None)
+                rollback_phase("rollback-create", failed_app["container_id"], env, inherited)
+                prepared = final_identity(previous, previous_image_id, runtime, require_health=False, require_running=False)
+                require(SHA256.fullmatch(prepared["container_id"]) and prepared["container_id"] not in
+                        {failed_app["container_id"], prior["container_id"]}, "rollback did not create a distinct prior App container")
+                assert_writer(None)
+                record["restored_candidate"] = prepared
+                return prepared
+
+            def start_previous(observed, env, inherited):
+                nonlocal healthy
+                require(prepared is not None and healthy is None and observed == prepared, "rollback start differs from prepared prior App")
+                assert_writer(None)
+                rollback_phase("rollback-start", prepared["container_id"], env, inherited)
+                healthy = final_identity(previous, previous_image_id, runtime, expected_container=prepared["container_id"])
+                assert_writer(healthy["container_id"])
+                return healthy
+
+            try:
+                binding = app_binding_class().rollback_provisional(
+                    grant, qualification, previous, runtime, fd, stop_candidate=stop_candidate, assert_writer=assert_writer,
+                    prepare_previous=prepare_previous, start_previous=start_previous)
+                require(healthy is not None and binding.get("kind") == "app-provisional-rollback-binding"
+                        and binding.get("status") == "completed" and binding.get("transaction_id") == transaction_id
+                        and binding.get("restored_container_id") == healthy["container_id"]
+                        and binding.get("owner_binary_sha256") == grant["owner"]["binary_sha256"]
+                        and binding.get("heartbeat") == 200, "rollback native Owner or prior App restoration is unconfirmed")
+                proof = binding.get("prior_owner_verification", {})
+                require(isinstance(proof, dict) and SHA256.fullmatch(proof.get("owner_config_sha256", ""))
+                        and ((proof.get("configuration_valid") is True and set(proof) == {"owner_config_sha256", "configuration_valid"})
+                             or (proof.get("source") == "nexus" and gate.timestamp(proof["expires_at"]) > dt.datetime.now(dt.timezone.utc)
+                                 and all(type(proof.get(name)) is int and proof[name] > 0
+                                         for name in ("approval_sequence", "revocation_sequence")))),
+                        "rollback predecessor Owner approval proof is missing or expired")
+                require_rollback_app_ref(runtime, previous["image"])
+                record.update(status="SUCCESS", phase="complete", observed=healthy, app_binding=binding)
+            except BaseException as error:
+                record.update(status="FAILED", mutation_may_have_started=True,
+                              follow_up="Preserve all incident evidence; no retry, compensating rollback, or DB overwrite")
+                if isinstance(getattr(error, "receipt", None), dict):
+                    record["app_binding"] = error.receipt
+                raise
+            finally:
+                record["finished_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+                receipt = control.sign(record, key)
+                state.write(claim, receipt)
+                with output.open("xb") as stream:
+                    stream.write(gate.canonical(receipt))
+            return receipt
+    finally:
+        os.close(fd)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["inspect", "deploy", "qualify-rollback"])
+    parser.add_argument("command", choices=["inspect", "deploy", "qualify-rollback", "rollback-provisional"])
     parser.add_argument("--request", type=Path, required=True)
     parser.add_argument("--key-file", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -572,6 +809,7 @@ def main():
     parser.add_argument("--runtime-root", type=Path)
     parser.add_argument("--state-directory", type=Path)
     parser.add_argument("--docker-engine-id")
+    parser.add_argument("--library-revision")
     args = parser.parse_args()
     try:
         signed, key, now = json.loads(args.request.read_bytes()), args.key_file.read_bytes(), dt.datetime.now(dt.timezone.utc)
@@ -582,6 +820,9 @@ def main():
             qualification = qualify_provisional_rollback(signed, key, now)
             with args.output.open("xb") as output:
                 output.write(gate.canonical(control.sign(qualification, key)))
+        elif args.command == "rollback-provisional":
+            execute_provisional_rollback(signed, key, args.source, args.runtime_root, control.State(args.state_directory),
+                                         args.docker_engine_id, args.library_revision, now, args.output)
         else:
             execute(signed, key, args.source, args.runtime_root, control.State(args.state_directory),
                     args.docker_engine_id, now, args.output)

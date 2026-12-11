@@ -26,6 +26,7 @@ class Deployment(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
+        self.real_final_identity = runner.final_identity
         (self.root / '.env.prod').touch()
         (self.root / 'data/db/app').mkdir(parents=True)
         (self.root / 'state').mkdir()
@@ -368,7 +369,7 @@ class Deployment(unittest.TestCase):
         binding.activate_provisional.assert_not_called()
         process.assert_called_once()
 
-    def test_failed_provisional_rollback_review_binds_prior_runtime_backup_migration_and_writer(self):
+    def rollback_review_fixture(self):
         self.image['Id'] = 'sha256:' + '3' * 64
         process, binding, candidate, _ = self.phased_execution()
         previous_id = '2' * 64
@@ -393,10 +394,21 @@ class Deployment(unittest.TestCase):
         failed = json.loads((self.root / 'receipt.json').read_bytes())
         previous = {'schema_version': 1, 'kind': 'runtime-deployment', 'product': self.product,
                     'status': 'SUCCESS', 'automatic_rollback': False, 'commit': '8' * 40, 'digest': 'sha256:' + '8' * 64,
-                    'version': '1.0.31', 'finished_at': (self.now - dt.timedelta(minutes=1)).isoformat()}
+                    'version': '1.0.31', 'started_at': (self.now - dt.timedelta(minutes=2)).isoformat(),
+                    'finished_at': (self.now - dt.timedelta(minutes=1)).isoformat()}
         previous['observed'] = {name: previous[name] for name in ('commit', 'digest', 'version')}
         previous['observed'].update(container_id=previous_id, image_id=self.container['Image'],
                                     compose_project=runner.PROJECT, heartbeat=200)
+        old_request = copy.deepcopy(self.request)
+        old_request.update({name: previous[name] for name in ('commit', 'digest', 'version')})
+        old_request.update(image=f"localhost:9290/{self.product}/prod/{old_request['version']}@{old_request['digest']}",
+                           created_at=(self.now - dt.timedelta(minutes=3)).isoformat(),
+                           expires_at=(self.now + dt.timedelta(minutes=11)).isoformat())
+        promotion = dict(old_request['promotion']['payload'], merge_commit=old_request['commit'], version=old_request['version'])
+        finalization = dict(old_request['finalization']['payload'], **{name: old_request[name] for name in ('commit', 'digest', 'version')})
+        old_request.update(promotion=runner.control.sign(promotion, self.key), finalization=runner.control.sign(finalization, self.key))
+        signed_old_request = runner.control.sign(old_request, self.key)
+        previous['request_sha256'] = hashlib.sha256(runner.gate.canonical(signed_old_request)).hexdigest()
         now = dt.datetime.now(dt.timezone.utc)
         review = {'schema_version': 1, 'kind': runner.ROLLBACK_REVIEW, 'product': self.product,
                   'authorized_by': 'isolated operator', 'created_at': now.isoformat(),
@@ -407,6 +419,11 @@ class Deployment(unittest.TestCase):
                              'status': 'exclusive-candidate', 'evidence_sha256': 'b' * 64},
                   'backup': {'path': str(backup_path), 'sha256': hashlib.sha256(backup_path.read_bytes()).hexdigest(),
                              'verification_evidence_sha256': 'c' * 64}}
+        return process, candidate, previous, signed_old_request, review, now
+
+    def test_failed_provisional_rollback_review_binds_prior_runtime_backup_migration_and_writer(self):
+        process, candidate, previous, _, review, now = self.rollback_review_fixture()
+        backup_path = Path(review['backup']['path'])
         key_file, request_file, output_file = [self.root / name for name in ('key', 'review.json', 'qualification.json')]
         key_file.write_bytes(self.key)
         request_file.write_bytes(runner.gate.canonical(runner.control.sign(review, self.key)))
@@ -432,8 +449,162 @@ class Deployment(unittest.TestCase):
         backup_path.write_bytes(b'changed snapshot')
         with self.assertRaisesRegex(ValueError, 'reviewed rollback backup changed'):
             runner.qualify_provisional_rollback(runner.control.sign(review, self.key), self.key, now)
-        self.assertEqual(runner.control.State(self.root / 'state').read(self.commit), failed)
+        self.assertEqual(runner.control.State(self.root / 'state').read(self.commit), review['failed_receipt'])
         self.assertEqual(process.call_count, 2)
+
+    def rollback_executor_fixture(self):
+        process, candidate, previous, signed_old_request, review, now = self.rollback_review_fixture()
+        state = runner.control.State(self.root / 'state')
+        state.root.chmod(0o700)
+        state.write(previous['commit'], review['previous_receipt'])
+        old_request = signed_old_request['payload']
+        env_file = self.root / '.env.prod'
+        original_env = f"STORAGE_BUCKET=shiba-prod\nAPP_IMAGE={old_request['image']}\n"
+        env_file.write_text(original_env)
+        grant = {'schema_version': 1, 'kind': runner.ROLLBACK_EXECUTION, 'product': self.product,
+                 'created_at': now.isoformat(), 'expires_at': review['expires_at'], 'authorized_by': review['authorized_by'],
+                 'operation_id': '12345678-1234-4abc-8abc-123456789abc', 'library_revision': '5' * 40,
+                 'source_commit': candidate['commit'], 'runtime_root': str(self.root), 'state_directory': str(state.root),
+                 'engine_id': 'fake-engine', 'holder': {'pid': 321, 'kernel_path': '/fixture/new-owner',
+                                                       'binary_sha256': '7' * 64, 'uid_start': f'{os.getuid()} fixture'},
+                 'owner': {'snapshot_id': '6' * 64, 'binary_sha256': '9' * 64}, 'binding_evidence': {'owner.json': 'a' * 64},
+                 'rollback_review': runner.control.sign(review, self.key), 'previous_request': signed_old_request}
+        inventory = [copy.deepcopy(self.container)]
+        inventory[0].update(Id=candidate['container_id'], Image=candidate['image_id'],
+                            State={'Status': 'restarting', 'Running': True, 'Restarting': True, 'Paused': False})
+        restored_id = '7' * 64
+        events = []
+        runner.containers.side_effect = lambda: inventory
+        runner.final_identity.side_effect = self.real_final_identity
+        runner.image_identity.side_effect = lambda req: previous['observed']['image_id'] if req['commit'] == previous['commit'] else candidate['image_id']
+        urlopen = patch.object(runner.urllib.request, 'urlopen')
+        response = urlopen.start()
+        response.return_value.__enter__.return_value.status = 200
+        self.addCleanup(urlopen.stop)
+
+        def command(argv, **kwargs):
+            if argv[:2] == ['docker', 'info']:
+                return 'fake-engine'
+            self.assertEqual(argv, ['docker', 'stop', '--time', '70', candidate['container_id']])
+            self.assertEqual(events, ['verified-predecessor'])
+            events.append('stop-candidate')
+            inventory[0]['State'].update(Status='exited', Running=False, Restarting=False)
+            return candidate['container_id']
+
+        def shell(argv, **kwargs):
+            env = kwargs['env']
+            self.assertEqual(argv, ['bash', 'scripts/deploy.sh', 'prod', 'deploy', old_request['image']])
+            self.assertEqual(env['SHIBA_ROLLBACK_SOURCE_COMMIT'], candidate['commit'])
+            self.assertEqual(env['SHIBA_EXPECTED_COMMIT'], previous['commit'])
+            self.assertIn(int(env['SHIBA_LIFECYCLE_LOCK_FD']), kwargs['pass_fds'])
+            self.assertNotEqual(env.get('DOCKER_HOST'), 'foreign-fixture')
+            phase = env['SHIBA_DEPLOY_PHASE']
+            if phase == 'rollback-create':
+                self.assertEqual(events, ['verified-predecessor', 'stop-candidate'])
+                self.assertEqual(env['SHIBA_DEPLOY_EXPECTED_CONTAINER'], candidate['container_id'])
+                inventory[0].update(Id=restored_id, Image=previous['observed']['image_id'])
+                inventory[0]['State'].update(Status='created', Running=False)
+                inventory[0]['Config']['Env'][2] = 'APP_VERSION=' + old_request['version']
+            else:
+                self.assertEqual(events[-1], 'resumed-predecessor')
+                self.assertEqual(phase, 'rollback-start')
+                self.assertEqual(env['SHIBA_DEPLOY_EXPECTED_CONTAINER'], restored_id)
+                inventory[0]['State'].update(Status='running', Running=True, Health={'Status': 'healthy'})
+            events.append(phase)
+            return types.SimpleNamespace(returncode=0)
+
+        def rollback_native(actual_grant, qualified, previous_request, runtime, fd, *, stop_candidate,
+                            assert_writer, prepare_previous, start_previous):
+            self.assertEqual(actual_grant['owner'], grant['owner'])
+            self.assertEqual(qualified['candidate'], candidate)
+            self.assertEqual(previous_request['image'], old_request['image'])
+            self.assertEqual(runtime, self.root)
+            events.append('verified-predecessor')
+            assert_writer(candidate['container_id'])
+            stop_candidate(candidate['container_id'])
+            admitted = {'SHIBA_SERVICE_CONTROL_JOB_ID': qualified['transaction_id'],
+                        'SHIBA_SERVICE_CONTROL_CONSUMER_ID': 'app-lifecycle-prod', 'DOCKER_HOST': 'foreign-fixture'}
+            prepared = prepare_previous(admitted, (fd,))
+            self.assertEqual(prepared['container_id'], restored_id)
+            self.assertNotIn('heartbeat', prepared)
+            events.append('resumed-predecessor')
+            healthy = start_previous(prepared, admitted, (fd,))
+            return {'kind': 'app-provisional-rollback-binding', 'status': 'completed', 'transaction_id': qualified['transaction_id'],
+                    'restored_container_id': restored_id, 'owner_binary_sha256': actual_grant['owner']['binary_sha256'],
+                    'heartbeat': healthy['heartbeat'],
+                    'prior_owner_verification': {'owner_config_sha256': 'f' * 64, 'source': 'nexus',
+                                                 'expires_at': actual_grant['expires_at'], 'approval_sequence': 3,
+                                                 'revocation_sequence': 3}}
+
+        runner.run.side_effect = command
+        process.side_effect = shell
+        native = patch.object(runner, 'app_binding_class', return_value=types.SimpleNamespace(rollback_provisional=rollback_native))
+        backend = native.start()
+        self.addCleanup(native.stop)
+        return grant, state, inventory, events, backend, process
+
+    def test_separately_signed_rollback_starts_prior_app_only_after_native_owner_and_cannot_replay(self):
+        grant, state, _, events, _, _ = self.rollback_executor_fixture()
+        original_env = (self.root / '.env.prod').read_bytes()
+        stamp = dt.datetime.now(dt.timezone.utc)
+        result = runner.execute_provisional_rollback(runner.control.sign(grant, self.key), self.key, self.root, self.root, state,
+                                                     grant['engine_id'], grant['library_revision'], stamp, self.root / 'rollback.json')
+        payload = runner.control.verify(result, self.key)
+        self.assertEqual(payload['status'], 'SUCCESS')
+        self.assertEqual(payload['observed']['container_id'], '7' * 64)
+        self.assertFalse(payload['database_restored'])
+        self.assertEqual(events, ['verified-predecessor', 'stop-candidate', 'rollback-create', 'resumed-predecessor', 'rollback-start'])
+        self.assertEqual((self.root / '.env.prod').read_bytes(), original_env)
+        review = grant['rollback_review']['payload']
+        self.assertEqual(state.read(self.commit), review['failed_receipt'])
+        self.assertEqual(state.read('8' * 40), review['previous_receipt'])
+        grant['operation_id'] = '12345678-1234-4abc-8abc-123456789abd'
+        with self.assertRaisesRegex(ValueError, 'rollback already claimed'):
+            runner.execute_provisional_rollback(runner.control.sign(grant, self.key), self.key, self.root, self.root, state,
+                                                grant['engine_id'], grant['library_revision'], stamp, self.root / 'again-rollback.json')
+
+    def test_live_rollback_writer_mismatch_preserves_incident_without_claim(self):
+        grant, state, inventory, events, backend, _ = self.rollback_executor_fixture()
+        foreign = copy.deepcopy(inventory[0])
+        foreign['Id'] = '6' * 64
+        foreign['Config']['Labels'] = {}
+        inventory.append(foreign)
+        with self.assertRaisesRegex(ValueError, 'another container shares PROD database tree'):
+            runner.execute_provisional_rollback(runner.control.sign(grant, self.key), self.key, self.root, self.root, state,
+                                                grant['engine_id'], grant['library_revision'], dt.datetime.now(dt.timezone.utc),
+                                                self.root / 'blocked-rollback.json')
+        backend.assert_not_called()
+        self.assertEqual(events, [])
+        self.assertEqual(len(list(state.root.glob('*.json'))), 2)
+
+    def test_started_rollback_failure_keeps_old_receipts_and_consumes_exact_transaction(self):
+        grant, state, _, events, _, process = self.rollback_executor_fixture()
+        shell = process.side_effect
+
+        def fail_start(argv, **kwargs):
+            if kwargs['env']['SHIBA_DEPLOY_PHASE'] == 'rollback-start':
+                return types.SimpleNamespace(returncode=1)
+            return shell(argv, **kwargs)
+
+        process.side_effect = fail_start
+        signed = runner.control.sign(grant, self.key)
+        now = dt.datetime.now(dt.timezone.utc)
+        output = self.root / 'rollback-failed.json'
+        with self.assertRaisesRegex(ValueError, 'no automatic rollback'):
+            runner.execute_provisional_rollback(signed, self.key, self.root, self.root, state,
+                                                grant['engine_id'], grant['library_revision'], now, output)
+        failed = runner.control.verify(json.loads(output.read_bytes()), self.key)
+        self.assertEqual(failed['status'], 'FAILED')
+        self.assertEqual(failed['phase'], 'rollback-start')
+        self.assertEqual(failed['restored_candidate']['container_id'], '7' * 64)
+        self.assertFalse(failed['database_restored'])
+        review = grant['rollback_review']['payload']
+        self.assertEqual(state.read(self.commit), review['failed_receipt'])
+        self.assertEqual(state.read('8' * 40), review['previous_receipt'])
+        with self.assertRaisesRegex(ValueError, 'rollback already claimed'):
+            runner.execute_provisional_rollback(signed, self.key, self.root, self.root, state,
+                                                grant['engine_id'], grant['library_revision'], now, self.root / 'repeat-rollback.json')
+        self.assertEqual(events, ['verified-predecessor', 'stop-candidate', 'rollback-create', 'resumed-predecessor'])
 
     def test_native_handoff_failure_cannot_issue_success_or_redeploy(self):
         process = self.execution_patches()

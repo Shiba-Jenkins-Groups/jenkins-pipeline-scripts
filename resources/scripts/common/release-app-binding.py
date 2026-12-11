@@ -14,6 +14,7 @@ import ctypes
 import datetime as dt
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -532,6 +533,17 @@ class NativeIO:
 
 
 class AppBinding:
+    @staticmethod
+    def rollback_provisional(grant, qualified, previous_request, runtime, lifecycle_fd, *,
+                             stop_candidate, assert_writer, prepare_previous, start_previous):
+        spec = importlib.util.spec_from_file_location(
+            "app_binding_rollback", Path(__file__).with_name("release-app-binding-rollback.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.execute(grant, qualified, previous_request, runtime, lifecycle_fd,
+                              stop_candidate=stop_candidate, assert_writer=assert_writer,
+                              prepare_previous=prepare_previous, start_previous=start_previous)
+
     @classmethod
     def repair(cls, verified_request, observed, runtime, lifecycle_fd, expected_binding_hashes, *, io=None):
         """Repair one ready binding after the trusted runner verifies receipts.
