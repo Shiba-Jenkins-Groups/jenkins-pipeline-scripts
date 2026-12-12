@@ -77,6 +77,7 @@ def run = { String mode, Map options = [:] ->
 
 def prepare = run('prepare')
 assert !prepare.errors
+assert prepare.calls.any { it.endsWith(' --configuration-only') }
 assert prepare.calls.contains('Seal Candidate for Later Authorized Deployment')
 assert prepare.calls.contains('build:' + product + '/prod')
 assert !prepare.calls.contains('Finalize Revalidated PROD Candidate')
@@ -85,6 +86,7 @@ assert !prepare.calls.contains('build:' + deployment)
 
 def resume = run('resume')
 assert !resume.errors
+assert !resume.calls.any { it.endsWith(' --configuration-only') }
 assert resume.calls.contains('Load Exact Prepared Candidate')
 assert !resume.calls.contains('Promote Verified Commit')
 assert !resume.calls.contains('build:' + product + '/prod')

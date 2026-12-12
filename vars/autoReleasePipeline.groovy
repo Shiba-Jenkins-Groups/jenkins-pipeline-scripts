@@ -189,7 +189,8 @@ def call(Map config = [:]) {
                         file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
                         withEnv(["RELEASE_JENKINS_URL=${config.jenkinsApiUrl}", "RELEASE_DEPLOY_LABEL=${config.deploymentNodeLabel}", "RELEASE_LIBRARY_REVISION=${config.libraryRevision}"]) {
                             sh 'python3 control/release-preflight.py'
-                            sh 'python3 control/release-evidence.py check-routing --jenkins-url "$RELEASE_JENKINS_URL" --deployment-label "$RELEASE_DEPLOY_LABEL" --library-revision "$RELEASE_LIBRARY_REVISION"'
+                            def routingCheck = 'python3 control/release-evidence.py check-routing --jenkins-url "$RELEASE_JENKINS_URL" --deployment-label "$RELEASE_DEPLOY_LABEL" --library-revision "$RELEASE_LIBRARY_REVISION"'
+                            sh (prepareOnly ? routingCheck + ' --configuration-only' : routingCheck)
                         }
                     }
                 }

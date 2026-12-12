@@ -531,6 +531,7 @@ def main():
     routing.add_argument("--jenkins-url", required=True)
     routing.add_argument("--deployment-label", required=True)
     routing.add_argument("--library-revision")
+    routing.add_argument("--configuration-only", action="store_true")
     collect = commands.add_parser("scan")
     collect.add_argument("--identity", type=Path, required=True)
     collect.add_argument("--source", type=Path, required=True)
@@ -547,8 +548,9 @@ def main():
                 owner_library_routing(jenkins_get(args.jenkins_url,
                     f"/job/{RELEASE_FOLDER}/job/{gate.PRODUCT}-prod-deploy/config.xml",
                     max_xml_bytes=xml_limits.OWNER_XML_BYTES), args.library_revision)
-            runtime_ready(json.loads(jenkins_get(args.jenkins_url, f"/job/{RELEASE_FOLDER}/job/{gate.PRODUCT}-prod-deploy/api/json")),
-                          json.loads(jenkins_get(args.jenkins_url, "/computer/api/json?depth=1")), args.deployment_label)
+            if not args.configuration_only:
+                runtime_ready(json.loads(jenkins_get(args.jenkins_url, f"/job/{RELEASE_FOLDER}/job/{gate.PRODUCT}-prod-deploy/api/json")),
+                              json.loads(jenkins_get(args.jenkins_url, "/computer/api/json?depth=1")), args.deployment_label)
         elif args.command == "inspect":
             args.output.write_bytes(gate.canonical(inspect(args.jenkins_url, args.branch, args.build,
                                                            args.candidate_root, args.lean_develop)))
