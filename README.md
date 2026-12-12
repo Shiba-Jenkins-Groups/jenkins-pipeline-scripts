@@ -218,3 +218,9 @@ git tag vX.Y.Z -m "vX.Y.Z - 說明" && git push origin main --tags
 | 專案 | 說明 |
 |------|------|
 | [claude-project](https://github.com/ShibaDev2026/claude-project) | Spring Boot 後端，引用本 Library 的 CI/CD 範例 |
+
+### Shiba App 的 Nexus 依賴交接
+
+`nexusDependencies: true` 只接受已核對的 Shiba App develop 或 prod 作業。Jenkins 先完成原 checkout 與 Secret Scan，再將同一次建置的鎖檔和下載工具交給專用 `shiba-nexus-download`。該節點沒有 SCM、發布憑證或 Docker socket，只能透過受管閘道讀取 Nexus。需先啟用專用節點及其按需管理程序，再在產品固定此 Library 並啟用選項。
+
+下載完成後，透過同一次建置內的 stash 移交依賴。建置與掃描端各自比對 job、build、commit、輸入檔案與套件校驗碼。Go 用工作目錄內的已驗證 SDK 和模組快取，Semgrep 在原隔離節點以離線 wheel 安裝。任一步缺件或失敗就中止，禁止退回直連。封存 `.nexus-deps/receipt.json`，不發布套件包。其他產品及未啟用選項的舊版保留原路徑。此切換只涵蓋指定的套件，Docker 引擎、掃描器資料來源及產品執行期各自管理。

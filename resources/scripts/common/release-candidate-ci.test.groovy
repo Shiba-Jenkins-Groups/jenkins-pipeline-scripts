@@ -43,6 +43,8 @@ def simulate = { boolean enabled, Map options = [:] ->
         [GIT_BRANCH: "origin/${branch}", GIT_COMMIT: (scanWorkspace && options.semgrepWrongSource ? 'c' : 'b') * 40]
     })
     binding.setVariable('deleteDir', { -> calls << 'clean-scan' })
+    binding.setVariable('stash', { Map value -> calls << 'stash:' + value.name })
+    binding.setVariable('unstash', { String name -> calls << 'unstash:' + name })
     binding.setVariable('libraryResource', { String path -> 'offline resource' })
     binding.setVariable('writeFile', { Map value -> })
     binding.setVariable('archiveArtifacts', { Map value -> calls << 'archive:' + value.artifacts })
@@ -65,6 +67,7 @@ def simulate = { boolean enabled, Map options = [:] ->
         if (command.contains('detect.sh &&')) {
             return "LANGUAGE=go\nBUILD_TOOL=go\nPOLICY_NAME=${branch}\nDO_PROD_DEPLOY=${branch == 'prod'}\nDO_ARTIFACT_PUBLISH=true\nDO_GIT_TAG=true\nDO_PACKAGE=true\nDO_DOCKER_BUILD=true\nDO_SCAN=true\nDO_PUSH=true\nDO_DEPLOY=true\nDO_K3S_VERIFY=true\nDEPLOY_NAMESPACE=${branch == 'prod' ? 'prod' : 'dev'}\nPIPELINE_TRUST=trusted\nDO_SECRET_SCAN=true"
         }
+        if (options.prepareFailure && command.contains('nexus-deps.py prepare')) { throw new IllegalStateException('No Nexus') }
         if (options.buildFailure && command.contains('/go-build.sh')) { throw new IllegalStateException('Build is not waivable') }
         if (options.semgrepFailure && command.contains('/semgrep-source-scan.sh')) { throw new IllegalStateException('Semgrep failed') }
         if (command.contains("--stage 'Test'")) { return options.testResult ?: 0 }
@@ -78,6 +81,7 @@ def simulate = { boolean enabled, Map options = [:] ->
             releaseFinalizeAfterVerification: true, fastContractCommand: "echo 'offline contract'", deployInputGate: false,
             dockerPruneEnabled: false, ciCapacityBuilder: options.ciBuilder ?: false,
             developLeanFlow: options.lean ?: false,
+            nexusDependencies: options.nexus ?: false,
             semgrepSourceScan: options.semgrep ?: false,
             profile: options.profile ?: 'full',
             runtimeVerification: options.compose ? 'container' : null, scanAuthority: options.compose && enabled ? 'coordinator' : null
@@ -145,6 +149,28 @@ def wrongScanSource = simulate(true, [branch: 'develop', lean: true, semgrep: tr
 assert wrongScanSource.failed && wrongScanSource.failureReason == 'Semgrep checkout does not match the build source commit'
 assert !wrongScanSource.calls.any { it == semgrepCommand || it == semgrepArtifacts }
 println 'PASS: optional Semgrep stage order, archiving, and tool failure on App develop'
+
+def isolated = [branch: 'develop', lean: true, ciBuilder: true, compose: true, semgrep: true, nexus: true]
+def dependencyBuild = simulate(true, isolated)
+assert !dependencyBuild.failed && dependencyBuild.environment.SHIBA_CI_NEXUS_OFFLINE == '1'
+assert dependencyBuild.calls.count('node:shiba-nexus-download') == 1
+assert dependencyBuild.calls.count('unstash:locked-downloads') == 2
+def expected = ['stash:dependency-locks', 'node:shiba-nexus-download', 'unstash:dependency-locks',
+                'python3 -B scripts/ci/nexus-deps.py prepare --wheels', 'stash:locked-downloads',
+                'python3 -B scripts/ci/nexus-deps.py restore', 'archive:.nexus-deps/receipt.json',
+                'node:ci-untrusted', 'checkout-scan', 'python3 -B scripts/ci/nexus-deps.py restore --wheels-only', semgrepCommand]
+def order = expected.collect { dependencyBuild.calls.indexOf(it) }
+assert order.min() >= 0 && order == order.toSorted()
+def noNexus = simulate(true, isolated + [prepareFailure: true])
+assert noNexus.failed && noNexus.failureReason == 'No Nexus' && noNexus.calls.count('clean-scan') == 2
+assert !noNexus.calls.any { it.contains('/go-build.sh') || it == semgrepCommand }
+def restrictedCandidate = simulate(true, [ciBuilder: true, compose: true, nexus: true])
+assert !restrictedCandidate.failed && restrictedCandidate.calls.contains('python3 -B scripts/ci/nexus-deps.py prepare')
+assert restrictedCandidate.calls.count('unstash:locked-downloads') == 1
+assert !restrictedCandidate.calls.any { it.contains('--wheels') }
+assert simulate(false, [nexus: true]).failed
+assert !scanned.calls.contains('node:shiba-nexus-download')
+println 'PASS: isolated locks, per-run handoff and fail-closed dependency download'
 
 candidate = simulate(true, [testResult: 10])
 assert !candidate.failed && candidate.result == 'UNSTABLE'

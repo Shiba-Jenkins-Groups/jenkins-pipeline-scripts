@@ -66,6 +66,12 @@ def call(Map config = [:]) {
     // Opt-in is restricted to this product's trusted release branches. Other
     // projects and PRs retain the existing build path and cannot request GC.
     def appCapacityBuilder = config.ciCapacityBuilder == true
+    def nexusDependencies = config.nexusDependencies == true
+    if (nexusDependencies && (!trustedBranch || !appCapacityBuilder || !composeVerification ||
+            !coordinatorScans || !(leanDevelop || (candidateMode && sourceBranch == 'prod')) ||
+            env.JOB_NAME != "shiba-go-ditch-api-project/${sourceBranch}")) {
+        error('Nexus dependency handoff is limited to the trusted App release branches')
+    }
     if (appCapacityBuilder && (!trustedBranch || !(env.JOB_NAME in [
             'shiba-go-ditch-api-project/develop', 'shiba-go-ditch-api-project/prod']))) {
         error('Dedicated CI builder is App trusted release branch-only')
@@ -218,6 +224,34 @@ def call(Map config = [:]) {
                         }
                     }
 
+                    stage('Nexus dependencies') {
+                        when { expression { nexusDependencies } }
+                        options { timeout(time: 15, unit: 'MINUTES') }
+                        steps {
+                            script {
+                                def wheels = leanDevelop && config.semgrepSourceScan == true
+                                def inputs = 'go.mod,go.sum,scripts/ci/nexus-deps.py,scripts/lib/ci-go-toolchain.py'
+                                if (wheels) { inputs += ',scripts/ci/semgrep-requirements.txt' }
+                                stash name: 'dependency-locks', includes: inputs
+                                node('shiba-nexus-download') {
+                                    deleteDir()
+                                    try {
+                                        unstash 'dependency-locks'
+                                        sh(wheels ? 'python3 -B scripts/ci/nexus-deps.py prepare --wheels' :
+                                                    'python3 -B scripts/ci/nexus-deps.py prepare')
+                                        stash name: 'locked-downloads', includes: '.nexus-deps/bundle.tar,.nexus-deps/receipt.json'
+                                    } finally {
+                                        deleteDir()
+                                    }
+                                }
+                                unstash 'locked-downloads'
+                                sh 'python3 -B scripts/ci/nexus-deps.py restore'
+                                archiveArtifacts artifacts: '.nexus-deps/receipt.json', allowEmptyArchive: false
+                                env.SHIBA_CI_NEXUS_OFFLINE = '1'
+                            }
+                        }
+                    }
+
                     stage('Semgrep SAST') {
                         when { expression { leanDevelop && config.semgrepSourceScan == true } }
                         options { timeout(time: 10, unit: 'MINUTES') }
@@ -232,6 +266,10 @@ def call(Map config = [:]) {
                                         echo "[ci-timing] git_semgrep_checkout_ms=${System.currentTimeMillis() - checkoutStarted}"
                                         if (!sourceCommit || scanCheckout.GIT_COMMIT != sourceCommit) {
                                             error('Semgrep checkout does not match the build source commit')
+                                        }
+                                        if (nexusDependencies) {
+                                            unstash 'locked-downloads'
+                                            sh 'python3 -B scripts/ci/nexus-deps.py restore --wheels-only'
                                         }
                                         sh 'bash scripts/ci/semgrep-source-scan.sh'
                                         archiveArtifacts artifacts: 'reports/semgrep/semgrep.json,reports/semgrep/semgrep.sarif,reports/semgrep/receipt.json'
