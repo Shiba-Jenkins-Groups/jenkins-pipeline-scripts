@@ -31,6 +31,16 @@ def call(Map config = [:]) {
     def releaseBuild = params.RELEASE_DEVELOP_BUILD?.toString() ?: ''
     def releaseCommit = params.RELEASE_DEVELOP_COMMIT?.toString() ?: ''
     def normalRelease = releaseBuild || releaseCommit
+    def releaseMode = params.PROD_RELEASE_MODE?.toString() ?: ''
+    def preparedCoordinator = params.PREPARED_COORDINATOR_BUILD?.toString() ?: ''
+    def prepareOnly = releaseMode == 'prepare'
+    def resumePrepared = releaseMode == 'resume'
+    if (!(releaseMode in ['', 'prepare', 'resume']) ||
+        (releaseMode && (!normalRelease || config.preparedReleaseEnabled != true)) ||
+        (resumePrepared && !(preparedCoordinator ==~ /[1-9][0-9]{0,8}/)) ||
+        (!resumePrepared && preparedCoordinator)) {
+        error('Prepared release requires an enabled, explicit prepare or exact resume request')
+    }
     def requestedBuild = params.SOURCE_BUILD?.toString()?.trim() ?: ''
     def requestedCommit = params.EXPECTED_COMMIT?.toString()?.trim() ?: ''
     def recoverCoordinator = params.RECOVER_COORDINATOR_BUILD?.toString()?.trim() ?: ''
@@ -118,6 +128,9 @@ def call(Map config = [:]) {
                  'scanner-db-manager.py',
                  'release-deploy.py', 'release-app-binding.py', 'release-binding-repair.py'].each { name ->
                     writeFile file: "control/${name}", text: libraryResource("scripts/common/${name}")
+                }
+                if (prepareOnly || resumePrepared) {
+                    writeFile file: 'control/release-prepared.py', text: libraryResource('scripts/common/release-prepared.py')
                 }
                 if (committed105) {
                     ['release-app-binding-committed.py', 'release-app-binding-committed-native.py',
@@ -353,6 +366,7 @@ python3 control/release-recovery.py handoff --root recovery --source recovery-so
                         if (branch == 'develop') {
                             if (review.decision != 'PASS') { error('Lean develop SUCCESS gate blocked') }
                         } else if (review.decision == 'NEEDS_APPROVAL') {
+                            if (prepareOnly) { error('Candidate preparation requires a passing gate without a new vulnerability exception') }
                             sh '''rm -rf "$RELEASE_PHASE/approval-request-evidence"
 cp -R "$RELEASE_PHASE/evidence" "$RELEASE_PHASE/approval-request-evidence"
 cp "$RELEASE_PHASE/review.json" "$RELEASE_PHASE/approval-request-review.json"'''
@@ -475,41 +489,60 @@ python3 control/release-rebuild.py handoff --root published --source prod/source
                     source_commit: releaseCommit, coordinator_job: env.JOB_NAME, coordinator_build: env.BUILD_NUMBER
                 ])
                 archiveArtifacts artifacts: 'release-authorization.json', allowEmptyArchive: false
-                stage('Deduplicate Release Source') {
-                    withCredentials([
-                        usernamePassword(credentialsId: config.mergeCredentials,
-                            usernameVariable: 'RELEASE_GIT_USER', passwordVariable: 'RELEASE_GIT_PASSWORD'),
-                        file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
-                        withEnv(["RELEASE_STATE=${config.stateDirectory}",
-                                 "GIT_ASKPASS=${control}/release-askpass.sh", 'GIT_TERMINAL_PROMPT=0']) {
-                            sh '''chmod 700 "$GIT_ASKPASS"
-python3 control/release-promotion.py status --source develop/source --state-directory "$RELEASE_STATE" \
-    --evidence develop/evidence/evidence.json --policy control/policy.json \
-    --receipt-key-file "$RECEIPT_KEY_FILE" --output source-status.json'''
+                if (!resumePrepared) {
+                    stage('Deduplicate Release Source') {
+                        withCredentials([
+                            usernamePassword(credentialsId: config.mergeCredentials,
+                                usernameVariable: 'RELEASE_GIT_USER', passwordVariable: 'RELEASE_GIT_PASSWORD'),
+                            file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
+                            withEnv(["RELEASE_STATE=${config.stateDirectory}",
+                                     "GIT_ASKPASS=${control}/release-askpass.sh", 'GIT_TERMINAL_PROMPT=0']) {
+                                sh '''chmod 700 "$GIT_ASKPASS"
+    python3 control/release-promotion.py status --source develop/source --state-directory "$RELEASE_STATE" \
+        --evidence develop/evidence/evidence.json --policy control/policy.json \
+        --receipt-key-file "$RECEIPT_KEY_FILE" --output source-status.json'''
+                            }
                         }
+                        archiveArtifacts artifacts: 'source-status.json', allowEmptyArchive: false
                     }
-                    archiveArtifacts artifacts: 'source-status.json', allowEmptyArchive: false
-                }
-                def sourceStatus = parseReleaseJson(readFile('source-status.json'))
-                if (sourceStatus.decision != 'NEW') {
-                    currentBuild.description = "${sourceStatus.decision.toString().toLowerCase()} ${sourceStatus.source_commit.take(12)}"
-                    return
+                    def sourceStatus = parseReleaseJson(readFile('source-status.json'))
+                    if (sourceStatus.decision != 'NEW') {
+                        currentBuild.description = "${sourceStatus.decision.toString().toLowerCase()} ${sourceStatus.source_commit.take(12)}"
+                        return
+                    }
                 }
             }
             stage('Prepare Managed Release Prerequisites') {
                 sh 'python3 control/scanner-db-manager.py --local-cache "$HOME/.cache/shiba-release-trivy" --output scanner-db-receipt.json'
                 archiveArtifacts artifacts: 'scanner-db-receipt.json', allowEmptyArchive: false
             }
-            stage('Promote Verified Commit') {
-                def promotionCommand = normalRelease ? 'promote' : 'recover'
-                withCredentials([
-                    usernamePassword(credentialsId: config.mergeCredentials,
-                        usernameVariable: 'RELEASE_GIT_USER', passwordVariable: 'RELEASE_GIT_PASSWORD'),
-                    file(credentialsId: config.approvalKeyCredentials, variable: 'APPROVAL_KEY_FILE'),
-                    file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
-                    withEnv(["RELEASE_ROOT=${root}", "RELEASE_STATE=${config.stateDirectory}",
-                             "GIT_ASKPASS=${control}/release-askpass.sh", 'GIT_TERMINAL_PROMPT=0']) {
-                        sh '''#!/usr/bin/env bash
+            if (resumePrepared) {
+                stage('Load Exact Prepared Candidate') {
+                    withCredentials([
+                        usernamePassword(credentialsId: config.jenkinsReadCredentials,
+                            usernameVariable: 'JENKINS_API_USER', passwordVariable: 'JENKINS_API_TOKEN'),
+                        file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
+                        withEnv(["PREPARED_COORDINATOR=${preparedCoordinator}", "PREPARED_SOURCE_BUILD=${sourceBuild}",
+                                 "PREPARED_SOURCE_COMMIT=${releaseCommit}", "PREPARED_LIBRARY=${config.libraryRevision}",
+                                 "PREPARED_JENKINS_URL=${config.jenkinsApiUrl}", 'PYTHONDONTWRITEBYTECODE=1']) {
+                            sh '''python3 control/release-prepared.py load --receipt-key-file "$RECEIPT_KEY_FILE" \
+    --coordinator-build "$PREPARED_COORDINATOR" --source-build "$PREPARED_SOURCE_BUILD" --source-commit "$PREPARED_SOURCE_COMMIT" \
+    --library-revision "$PREPARED_LIBRARY" --jenkins-url "$PREPARED_JENKINS_URL" --promotion promotion.json --output resumed-candidate.json'''
+                        }
+                    }
+                    archiveArtifacts artifacts: 'resumed-candidate.json,promotion.json', allowEmptyArchive: false
+                }
+            } else {
+                stage('Promote Verified Commit') {
+                    def promotionCommand = normalRelease ? 'promote' : 'recover'
+                    withCredentials([
+                        usernamePassword(credentialsId: config.mergeCredentials,
+                            usernameVariable: 'RELEASE_GIT_USER', passwordVariable: 'RELEASE_GIT_PASSWORD'),
+                        file(credentialsId: config.approvalKeyCredentials, variable: 'APPROVAL_KEY_FILE'),
+                        file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
+                        withEnv(["RELEASE_ROOT=${root}", "RELEASE_STATE=${config.stateDirectory}",
+                                 "GIT_ASKPASS=${control}/release-askpass.sh", 'GIT_TERMINAL_PROMPT=0']) {
+                            sh '''#!/usr/bin/env bash
 set -euo pipefail
 chmod 700 "$GIT_ASKPASS"
 approval=()
@@ -519,17 +552,45 @@ python3 control/release-promotion.py ''' + promotionCommand + ''' --source devel
     --approval-key-file "$APPROVAL_KEY_FILE" --receipt-key-file "$RECEIPT_KEY_FILE" \
     "${approval[@]}" --output promotion.json
 '''
+                        }
                     }
+                    archiveArtifacts artifacts: 'promotion.json', allowEmptyArchive: false
                 }
-                archiveArtifacts artifacts: 'promotion.json', allowEmptyArchive: false
             }
             def promotion = parseReleaseJson(readFile('promotion.json'))
-            def prodRun
-            stage('Run PROD CI/CD') {
-                prodRun = build(job: "${product}/prod", wait: true, propagate: false, quietPeriod: 0)
-                if (!(prodRun.result in ['SUCCESS', 'UNSTABLE'])) { error('PROD CI/CD failed; no deployment authorized') }
+            Integer formalProdBuild
+            if (resumePrepared) {
+                formalProdBuild = parseReleaseJson(readFile('resumed-candidate.json')).prod_build as Integer
+            } else {
+                stage('Run PROD CI/CD') {
+                    def prodRun = build(job: "${product}/prod", wait: true, propagate: false, quietPeriod: 0)
+                    if (!(prodRun.result in ['SUCCESS', 'UNSTABLE'])) { error('PROD CI/CD failed; no deployment authorized') }
+                    formalProdBuild = prodRun.number as Integer
+                }
             }
-            verifyPhase('prod', prodRun.number as Integer, promotion.payload.merge_commit.toString())
+            verifyPhase('prod', formalProdBuild, promotion.payload.merge_commit.toString())
+            if (resumePrepared) {
+                def resumed = parseReleaseJson(readFile('resumed-candidate.json'))
+                def verified = parseReleaseJson(readFile('prod/evidence/evidence.json'))
+                if (verified.image_digest != resumed.digest || verified.immutable_image != resumed.image) {
+                    error('The freshly verified PROD image differs from the prepared candidate')
+                }
+            }
+            if (prepareOnly) {
+                stage('Seal Candidate for Later Authorized Deployment') {
+                    withCredentials([file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
+                        withEnv(["PREPARED_SOURCE_BUILD=${sourceBuild}", "PREPARED_SOURCE_COMMIT=${releaseCommit}",
+                                 "PREPARED_LIBRARY=${config.libraryRevision}", 'PYTHONDONTWRITEBYTECODE=1']) {
+                            sh '''python3 control/release-prepared.py seal --receipt-key-file "$RECEIPT_KEY_FILE" \
+    --coordinator-build "$BUILD_NUMBER" --source-build "$PREPARED_SOURCE_BUILD" --source-commit "$PREPARED_SOURCE_COMMIT" \
+    --library-revision "$PREPARED_LIBRARY" --promotion promotion.json --evidence prod/evidence/evidence.json --output prepared-candidate.json'''
+                        }
+                    }
+                    archiveArtifacts artifacts: 'prepared-candidate.json', allowEmptyArchive: false
+                    currentBuild.description = "PROD candidate prepared ${promotion.payload.merge_commit.take(12)}"
+                }
+                return
+            }
             stage('Finalize Revalidated PROD Candidate') {
               try {
                 withCredentials([
@@ -586,7 +647,7 @@ python3 control/release-promotion.py handoff --promotion promotion.json --finali
                             writeFile file: 'control/release-summary.py',
                                 text: libraryResource('scripts/common/release-summary.py')
                             withEnv(["RELEASE_JENKINS_URL=${config.jenkinsApiUrl}", "SUMMARY_SOURCE_BUILD=${sourceBuild}",
-                                     "SUMMARY_PROD_BUILD=${prodRun.number}", "SUMMARY_OWNER_BUILD=${deployed.number}",
+                                     "SUMMARY_PROD_BUILD=${formalProdBuild}", "SUMMARY_OWNER_BUILD=${deployed.number}",
                                      "SUMMARY_OWNER_RESULT=${deployed.result}"]) {
                                 withCredentials([usernamePassword(credentialsId: config.jenkinsReadCredentials,
                                     usernameVariable: 'JENKINS_API_USER', passwordVariable: 'JENKINS_API_TOKEN')]) {

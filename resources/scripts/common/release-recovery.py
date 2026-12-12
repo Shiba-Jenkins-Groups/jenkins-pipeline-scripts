@@ -79,6 +79,7 @@ def coordinator_source(build, source_build, expected_commit, policy):
     )
     allowed = {name for pair in source_fields for name in pair} | {
         'RECOVER_COORDINATOR_BUILD', 'RECOVER_OWNER_BUILD',
+        'PROD_RELEASE_MODE', 'PREPARED_COORDINATOR_BUILD',
         'REBUILD_PROD_COMMIT', 'PUBLISHED_COORDINATOR_BUILD',
         'APP_BINDING_105_OBSERVE', 'APP_BINDING_105_REVIEW',
         'APP_BINDING_REPAIR_COORDINATOR_BUILD', 'APP_BINDING_REPAIR_OWNER_BUILD',
