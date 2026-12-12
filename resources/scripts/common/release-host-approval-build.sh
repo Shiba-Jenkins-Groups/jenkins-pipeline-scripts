@@ -61,7 +61,9 @@ go version -m dist/service-control/owner-darwin-arm64 | grep -F "vcs.revision=${
 python3 -I -B tests/lifecycle-lock.py
 python3 -I -B tests/controlled-deploy.py
 bash scripts/tests/paired-backup.sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -p '*_test.py'
+# The OCR artifact fixtures assert an exact 0555/0444 install mode.
+# Keep the workspace private and apply their normal umask only to tests.
+(umask 022; PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -p '*_test.py')
 
 # Keep the already reviewed shared helper byte-identical for this Owner handoff.
 # The App source keeps its own separate deployment-script helper.
