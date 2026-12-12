@@ -3,6 +3,7 @@
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 
 def module(name, path):
@@ -58,6 +60,46 @@ def image_identity(path, commit, number):
     return manifest["config"]["digest"], descriptors[0]["digest"]
 
 
+def docker_load_archive(source, destination, image_id, manifest_digest, tag):
+    """Adapt OCI framing for classic Docker, preserving the config and every layer byte."""
+    def member(target, name, data, size):
+        entry = tarfile.TarInfo(name)
+        entry.size = size
+        entry.mode = 0o600
+        target.addfile(entry, data)
+
+    with tarfile.open(source, "r:") as oci, tarfile.open(destination, "x:") as docker:
+        index = json_member(oci, "index.json")
+        selected = index["manifests"][0]
+        require(selected["digest"] == manifest_digest, "OCI manifest changed before Docker load")
+        manifest = image_descriptor(oci, selected)
+        config_ref = manifest["config"]
+        require(config_ref["digest"] == image_id, "OCI image config changed before Docker load")
+        image_descriptor(oci, config_ref)
+        config_name = image_id.removeprefix("sha256:") + ".json"
+        with oci.extractfile("blobs/sha256/" + image_id.removeprefix("sha256:")) as data:
+            member(docker, config_name, data, config_ref["size"])
+        layer_paths = []
+        for number, layer in enumerate(manifest["layers"]):
+            digest = layer["digest"]
+            require(re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                    and layer["mediaType"] in {"application/vnd.oci.image.layer.v1.tar",
+                                               "application/vnd.oci.image.layer.v1.tar+gzip"},
+                    "unsupported OCI image layer")
+            item = oci.getmember("blobs/sha256/" + digest.removeprefix("sha256:"))
+            require(item.isfile() and item.size == layer["size"] and 0 < item.size <= 1 << 30,
+                    "OCI image layer size differs")
+            with oci.extractfile(item) as data:
+                require(hashlib.file_digest(data, "sha256").hexdigest() == digest.removeprefix("sha256:"),
+                        "OCI layer digest differs before Docker load")
+            name = f"layers/{number}/layer.tar"
+            with oci.extractfile(item) as data:
+                member(docker, name, data, item.size)
+            layer_paths.append(name)
+        raw = json.dumps([{"Config": config_name, "RepoTags": [tag], "Layers": layer_paths}]).encode()
+        member(docker, "manifest.json", io.BytesIO(raw), len(raw))
+
+
 def verify_go(reports, commit):
     native = {"messages": evidence.stream_objects((reports / "govulncheck.jsonl").read_text())}
     configs = [item["config"] for item in native["messages"] if "config" in item]
@@ -84,7 +126,11 @@ def verify_image(output, reports, commit, number):
     known = runtime.docker("image", "inspect", image_id, check=False).returncode == 0
     require(not known, "sign-only image identity unexpectedly already exists")
     try:
-        runtime.docker("load", "--input", str(path), timeout=300)
+        with tempfile.TemporaryDirectory(prefix=".docker-load-", dir=output) as temporary:
+            load_tar = Path(temporary) / "docker.tar"
+            tag = f"shiba-host-approval-verify:{number}-{image_id[7:19]}"
+            docker_load_archive(path, load_tar, image_id, digest, tag)
+            runtime.docker("load", "--input", str(load_tar), timeout=300)
         loaded = json.loads(runtime.docker("image", "inspect", image_id).stdout)
         require(len(loaded) == 1 and loaded[0]["Id"] == image_id, "Docker did not load the exact OCI archive config")
         raw = output / "trivy-image.json"
