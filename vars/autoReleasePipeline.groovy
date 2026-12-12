@@ -35,6 +35,8 @@ def call(Map config = [:]) {
     def preparedCoordinator = params.PREPARED_COORDINATOR_BUILD?.toString() ?: ''
     def prepareOnly = releaseMode == 'prepare'
     def resumePrepared = releaseMode == 'resume'
+    def priorPreparation = config.priorPreparation
+    def usesPriorPreparation = resumePrepared && priorPreparation?.coordinatorBuild == preparedCoordinator
     if (!(releaseMode in ['', 'prepare', 'resume']) ||
         (releaseMode && (!normalRelease || config.preparedReleaseEnabled != true)) ||
         (resumePrepared && !(preparedCoordinator ==~ /[1-9][0-9]{0,8}/)) ||
@@ -72,6 +74,11 @@ def call(Map config = [:]) {
             error('Normal release requires one authorized user, exact develop build and full commit')
         }
         sourceBuild = releaseBuild as Integer
+        if (usesPriorPreparation &&
+            (priorPreparation.developBuild != releaseBuild || priorPreparation.sourceCommit != releaseCommit ||
+             !(priorPreparation.libraryRevision ==~ /[0-9a-f]{40}/))) {
+            error('Prior prepared release differs from its trusted source')
+        }
     } else if (committed105) {
         if (config.binding105Enabled != true || !(config.binding105DriverSha256 ==~ /[0-9a-f]{64}/) ||
             !(config.binding105Approver instanceof String) || !config.binding105Approver.trim() ||
@@ -524,7 +531,7 @@ python3 control/release-rebuild.py handoff --root published --source prod/source
                             usernameVariable: 'JENKINS_API_USER', passwordVariable: 'JENKINS_API_TOKEN'),
                         file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
                         withEnv(["PREPARED_COORDINATOR=${preparedCoordinator}", "PREPARED_SOURCE_BUILD=${sourceBuild}",
-                                 "PREPARED_SOURCE_COMMIT=${releaseCommit}", "PREPARED_LIBRARY=${config.libraryRevision}",
+                                 "PREPARED_SOURCE_COMMIT=${releaseCommit}", "PREPARED_LIBRARY=${usesPriorPreparation ? priorPreparation.libraryRevision : config.libraryRevision}",
                                  "PREPARED_JENKINS_URL=${config.jenkinsApiUrl}", 'PYTHONDONTWRITEBYTECODE=1']) {
                             sh '''python3 control/release-prepared.py load --receipt-key-file "$RECEIPT_KEY_FILE" \
     --coordinator-build "$PREPARED_COORDINATOR" --source-build "$PREPARED_SOURCE_BUILD" --source-commit "$PREPARED_SOURCE_COMMIT" \
@@ -532,6 +539,13 @@ python3 control/release-rebuild.py handoff --root published --source prod/source
                         }
                     }
                     archiveArtifacts artifacts: 'resumed-candidate.json,promotion.json', allowEmptyArchive: false
+                    if (usesPriorPreparation) {
+                        def resumed = parseReleaseJson(readFile('resumed-candidate.json'))
+                        if (resumed.prod_build.toString() != priorPreparation.prodBuild ||
+                            resumed.commit != priorPreparation.prodCommit || resumed.digest != priorPreparation.digest) {
+                            error('Prior prepared release differs from its trusted PROD candidate')
+                        }
+                    }
                 }
             } else {
                 stage('Promote Verified Commit') {
@@ -604,6 +618,7 @@ python3 control/release-promotion.py ''' + promotionCommand + ''' --source devel
                              "GIT_ASKPASS=${control}/release-askpass.sh", 'GIT_TERMINAL_PROMPT=0']) {
                         sh '''#!/usr/bin/env bash
 set -euo pipefail
+chmod 700 "$GIT_ASKPASS"
 approval=()
 if [[ -f prod/approval.json ]]; then approval=(--approval prod/approval.json); fi
 python3 control/release-finalization.py --source prod/source --state-directory "$FINALIZATION_STATE" \
