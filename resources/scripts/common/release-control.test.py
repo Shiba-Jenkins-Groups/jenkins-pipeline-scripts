@@ -155,6 +155,68 @@ class Controls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'required CI stage missing'):
             adapter.completed_build(built, workflow, None, 'develop', 188, lean=True)
 
+    def test_nexus_transfer_binds_exact_job_and_checkout(self):
+        import hashlib
+        built, flow = self.lean_inputs()
+        flow['stages'][4:4] = [dict(name=n, status='SUCCESS') for n in ('Nexus dependencies', 'Semgrep SAST')]
+        source = (self.root / 'receipt-source').resolve()
+        source.mkdir()
+        sdk = 'a' * 64
+        files = {'go.mod': b'module test', 'go.sum': b'locked', 'scripts/ci/nexus-deps.py': b'never executed',
+                 adapter.TOOLCHAIN: ("    'linux-arm64': ('" + sdk + "', 1),\n").encode(),
+                 adapter.WHEELS: b'example==1 --hash=sha256:' + b'9' * 64}
+        for name, content in files.items():
+            p = source / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(content)
+        (source / 'Jenkinsfile').write_text('    nexusDependencies: true,\n    semgrepSourceScan: true,\n')
+        receipt = dict(schema=1, job=adapter.gate.PRODUCT + '/develop', commit='b' * 40, build_number='188',
+                       sdk_sha256=sdk, bundle_sha256='d' * 64, module_count=1, wheel_count=1,
+                       inputs={k:hashlib.sha256(v).hexdigest() for k,v in files.items()})
+        def collect(value):
+            with patch.object(adapter, 'jenkins_get', side_effect=[
+                    json.dumps(built), json.dumps(flow), value]) as get:
+                result = adapter.inspect('http://fixture.invalid', 'develop', 188, lean=True)
+                self.assertEqual(get.call_args.args[1],
+                    '/job/shiba-go-ditch-api-project/job/develop/188/artifact/.nexus-deps/receipt.json')
+                return result
+        raw = json.dumps(receipt).encode()
+        evidence = collect(raw)
+        adapter.verify_dependency_inputs(evidence, source)
+        for key, value in [('commit','f'*40),('job','other'),('schema',True),('build_number','189'),
+                           ('module_count',False),('bundle_sha256','x'),('inputs',{}),('wheel_count',0),
+                           ('sdk_sha256','9'*64),('wheel_count',2)]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                adapter.verify_dependency_inputs(collect(json.dumps(dict(receipt,**{key:value})).encode()), source)
+        for bad in [b'{"schema":1,' + raw[1:], b' ' * 16385 + raw]:
+            with self.assertRaises(ValueError):
+                collect(bad)
+        for name in ['Nexus dependencies','Semgrep SAST']:
+            with self.assertRaises(ValueError):
+                adapter.verify_dependency_inputs(dict(evidence, stages=[
+                    s for s in evidence['stages'] if s['name']!=name]), source)
+        (source/'go.sum').write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'checkout digest mismatch'):
+            adapter.verify_dependency_inputs(evidence, source)
+
+    def test_nexus_stage_must_be_successful_and_unique(self):
+        for statuses in [('SUCCESS','SUCCESS'),('UNSTABLE',),('FAILURE',),('NOT_EXECUTED',)]:
+            built, flow = self.lean_inputs()
+            flow['stages'].extend(dict(name='Nexus dependencies',status=s) for s in statuses)
+            with self.assertRaisesRegex(ValueError, 'Nexus stage'):
+                adapter.completed_build(built, flow, None, 'develop',188,lean=True)
+
+    def test_prod_transfer_does_not_require_wheels_or_allow_pr(self):
+        identity=dict(branch='prod',job=adapter.gate.PRODUCT+'/prod',build=265,commit='c'*40,
+                      stages=[dict(name='Nexus dependencies',result='SUCCESS')])
+        receipt = dict(schema=1, job=identity['job'], commit=identity['commit'], build_number='265',
+                       sdk_sha256='a'*64, bundle_sha256='d'*64, module_count=42, wheel_count=0,
+                       inputs={k:'e'*64 for k in ('go.mod','go.sum','scripts/ci/nexus-deps.py',adapter.TOOLCHAIN)})
+        self.assertEqual(adapter.dependency_receipt(json.dumps(receipt).encode(),identity),receipt)
+        for update in (dict(job=adapter.gate.PRODUCT+'/PR-1'),dict(wheel_count=67)):
+            with self.assertRaises(ValueError):
+                adapter.dependency_receipt(json.dumps(dict(receipt, **update)).encode(),identity)
+
     def test_lean_develop_semgrep_must_be_successful_and_unique(self):
         built, workflow = self.lean_inputs()
         for status in ('NOT_EXECUTED', 'FAILED', 'UNSTABLE', 'ABORTED'):

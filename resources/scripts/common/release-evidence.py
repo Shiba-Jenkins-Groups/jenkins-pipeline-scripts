@@ -70,6 +70,193 @@ def key_values(raw):
     return values
 
 
+DEPENDENCIES = 'Nexus dependencies'
+RECEIPT_PATH = '.nexus-deps/receipt.json'
+TOOLCHAIN = 'scripts/lib/ci-go-toolchain.py'
+WHEELS = 'scripts/ci/semgrep-requirements.txt'
+
+
+def dependency_receipt(raw, identity):
+    """Validate identity at collection. Source files are checked after trusted checkout."""
+    def unique(items):
+        result = dict(items)
+        require(len(result) == len(items), 'ambiguous Nexus receipt')
+        return result
+
+    require(len(raw) <= 16384, 'oversized Nexus receipt')
+    receipt = json.loads(raw, object_pairs_hook=unique)
+    require(isinstance(receipt, dict) and set(receipt) == {
+        'schema', 'job', 'build_number', 'commit', 'inputs', 'sdk_sha256',
+        'bundle_sha256', 'module_count', 'wheel_count'
+    }, 'invalid Nexus receipt schema')
+    require(type(receipt['schema']) is int and receipt['schema'] == 1
+            and receipt['build_number'] == str(identity['build']) and receipt['job'] == identity['job']
+            and receipt['commit'] == identity['commit'], 'Nexus receipt belongs to another build')
+    wheels = any(stage['name'] == gate.SEMGREP_SAST_STAGE for stage in identity['stages'])
+    files = {'go.mod', 'go.sum', 'scripts/ci/nexus-deps.py', TOOLCHAIN} | ({WHEELS} if wheels else set())
+    require(isinstance(receipt['inputs'], dict) and set(receipt['inputs']) == files
+            and all(isinstance(v, str) and re.fullmatch('[0-9a-f]{64}', v) for v in
+                    [*receipt['inputs'].values(), receipt['sdk_sha256'], receipt['bundle_sha256']])
+            and type(receipt['module_count']) is int and receipt['module_count'] > 0
+            and type(receipt['wheel_count']) is int and receipt['wheel_count'] >= 0
+            and (receipt['wheel_count'] > 0) == wheels, 'invalid Nexus input evidence')
+    return receipt
+
+
+def verify_dependency_inputs(identity, source):
+    # No branch code is imported or executed by the trusted coordinator.
+    def read(name):
+        path = source / name
+        require(path.resolve() == path and path.is_file() and path.stat().st_size <= 2 << 20,
+                'unsafe Nexus source file')
+        return path.read_bytes()
+
+    seen = any(stage['name'] == DEPENDENCIES for stage in identity['stages'])
+    has_script = (source / 'scripts/ci/nexus-deps.py').exists()
+    if not seen and not has_script and 'dependency_receipt' not in identity:
+        return  # Older releases predate the controlled downloader.
+    pipeline = read('Jenkinsfile')
+    configured = re.findall(rb'(?m)^\s*nexusDependencies\s*:\s*(true|false)\s*,?\s*$', pipeline)
+    require(configured == [b'true'] and seen and has_script and 'dependency_receipt' in identity,
+            'Nexus stage, receipt and checkout do not agree')
+    if identity['branch'] == 'develop' and re.search(rb'(?m)^\s*semgrepSourceScan\s*:\s*true\s*,?\s*$', pipeline):
+        require(any(s['name'] == gate.SEMGREP_SAST_STAGE for s in identity['stages']), 'missing Semgrep stage')
+    data = dependency_receipt(gate.canonical(identity['dependency_receipt']), identity)
+    for name, expected in data['inputs'].items():
+        require(hashlib.sha256(read(name)).hexdigest() == expected, 'Nexus checkout digest mismatch')
+    sdk = re.findall(rb"""(?m)^\s*['"]linux-arm64['"]:\s*\(['"]([a-f0-9]{64})['"],""", read(TOOLCHAIN))
+    require(sdk == [data['sdk_sha256'].encode()], 'Nexus SDK differs from product toolchain')
+    if WHEELS in data['inputs']:
+        lines = [line for line in read(WHEELS).splitlines() if line and not line.startswith(b'#')]
+        require(len(lines) == data['wheel_count'] and
+                all(re.fullmatch(rb'[A-Za-z0-9_.-]+==[A-Za-z0-9_.-]+ --hash=sha256:[a-f0-9]{64}', l)
+                    for l in lines), 'Nexus wheel count or lock format mismatch')
+
+
+SOURCE_REMOTE = 'http://source-read:8081/ShibaDev2026/shiba-go-ditch-api-project.git'
+LIBRARY_REMOTE = 'https://github.com/Shiba-Jenkins-Groups/jenkins-pipeline-scripts.git'
+SOURCE_WORKER = 'reports/source-worker.json'
+HANDOFF = 'Validate source handoff'
+SOURCE_STAGES = ['Prepare（準備）', 'Checkout', 'Load Scripts', 'Detect',
+                 'Continuous Integration（持續整合）', 'Secret Scan', DEPENDENCIES,
+                 gate.SEMGREP_SAST_STAGE, 'Build', 'Test', 'Package / Publish / Tag',
+                 HANDOFF, 'Declarative: Post Actions']
+
+
+def source_checkout(build, workflow, lean):
+    """Never interpret the isolated checkout as a legacy GitHub checkout, or vice versa."""
+    actions = build.get('actions', [])
+    if not (any(s['name'] == HANDOFF for s in workflow.get('stages', []))
+            or any(SOURCE_REMOTE in a.get('remoteUrls', []) for a in actions)
+            or any(a.get('relativePath') == SOURCE_WORKER for a in build.get('artifacts', []))):
+        return None
+    require(lean and [s['name'] for s in workflow['stages']] == SOURCE_STAGES
+            and all(s['status'] == 'SUCCESS' for s in workflow['stages']),
+            'isolated develop stage contract mismatch')
+    require(type(build.get('queueId')) is int and build['queueId'] > 0
+            and urllib.parse.urlsplit(build.get('url', '')).path ==
+            f"/job/{gate.PRODUCT}/job/develop/{build['number']}/", 'wrong isolated source job')
+    revisions = [a for a in actions if a.get('lastBuiltRevision')]
+
+    def revision(remote):
+        matches = [a['lastBuiltRevision'] for a in revisions if a.get('remoteUrls') == [remote]]
+        require(len(matches) == 1 and gate.SHA.fullmatch(matches[0].get('SHA1', '')),
+                'missing or ambiguous isolated Git revision')
+        return matches[0]
+
+    source = revision(SOURCE_REMOTE)
+    library = revision(LIBRARY_REMOTE)
+    require(len(revisions) == 2 and [b['name'] for b in source['branch']] == ['refs/remotes/origin/develop'],
+            'unexpected isolated source ref')
+    return {'commit': source['SHA1'], 'library': library['SHA1'], 'queue': build['queueId']}
+
+
+def source_handoff(base, prefix, build, identity, receipt):
+    """Cross-check artifacts from this exact run. No branch code runs on the coordinator."""
+    hashes = {RECEIPT_PATH: hashlib.sha256(receipt).hexdigest()}
+
+    def unique(pairs):
+        value = dict(pairs)
+        require(len(pairs) == len(value), 'duplicate source evidence field')
+        return value
+
+    def report(name, limit=16384):
+        raw = jenkins_get(base, prefix + 'artifact/' + name, max_bytes=limit)
+        require(0 < len(raw) <= limit, 'invalid source report size')
+        hashes[name] = hashlib.sha256(raw).hexdigest()
+        return json.loads(raw, object_pairs_hook=unique)
+
+    worker = report(SOURCE_WORKER)
+    deps = identity['dependency_receipt']
+    require(type(worker.get('schema')) is int and worker['schema'] == 1 and worker.get('status') == 'PASS'
+            and worker.get('job') == identity['job'] and worker.get('build') == str(identity['build'])
+            and worker.get('release_authority') is False and worker.get('commit') == identity['commit']
+            and worker.get('node') == 'shiba-app-source-offline' and worker.get('go_proxy') == 'off'
+            and worker.get('workspace') == '/home/jenkins/agent/workspace/isolated-compile'
+            and worker.get('receipt_sha256') == hashes[RECEIPT_PATH]
+            and worker.get('bundle_sha256') == deps['bundle_sha256'], 'isolated worker identity mismatch')
+    require(worker.get('binary_stamp') == {'vcs': 'git', 'vcs.revision': identity['commit'],
+            'vcs.modified': 'false', 'GOOS': 'linux', 'GOARCH': 'arm64', 'CGO_ENABLED': '0'}
+            and type(worker.get('binary_bytes')) is int and worker['binary_bytes'] > 0
+            and gate.SHA.fullmatch(worker.get('tree', '')) and all(re.fullmatch('[a-f0-9]{64}', worker.get(k, ''))
+                for k in ('binary_sha256', 'source_pack_sha256', 'junit_sha256')), 'invalid source binary evidence')
+
+    junit = 'reports/junit/go-tests.xml'
+    xml = jenkins_get(base, prefix + 'artifact/' + junit, max_xml_bytes=xml_limits.JUNIT_BYTES)
+    hashes[junit] = hashlib.sha256(xml).hexdigest()
+    require(hashes[junit] == worker['junit_sha256'] and
+            xml_limits.validate('gate-junit', xml, gate.InvalidEvidence) == 0, 'source JUnit report mismatch')
+    tests = worker['tests']
+    actions = [a for a in build['actions'] if a.get('_class') == 'hudson.tasks.junit.TestResultAction']
+    require(len(actions) == 1 and set(tests) == {'passed', 'skipped', 'failed'}
+            and all(type(v) is int and v >= 0 for v in tests.values()) and tests['passed'] > 0
+            and tests['failed'] == actions[0].get('failCount') == 0
+            and tests['skipped'] == actions[0].get('skipCount')
+            and actions[0].get('totalCount') == tests['passed'] + tests['skipped'], 'isolated JUnit counts differ')
+
+    require(report('gitleaks-report.json') == [], 'source secret scan did not pass')
+    scan = report('reports/semgrep/receipt.json')
+    native = report('reports/semgrep/semgrep.json', 32 << 20)
+    sarif = report('reports/semgrep/semgrep.sarif', 32 << 20)
+    paths = native.get('paths', {}).get('scanned')
+    require(scan.get('source_commit') == identity['commit'] and scan.get('build_number') == str(identity['build'])
+            and scan.get('scanner') == 'semgrep-ce' and scan.get('scanner_version') == native.get('version')
+            and scan.get('requirements_sha256') == deps['inputs'][WHEELS]
+            and native.get('errors') == [] and isinstance(paths, list) and paths
+            and type(scan.get('files_scanned')) is int and scan['files_scanned'] == len(paths)
+            and isinstance(native.get('results'), list) and type(scan.get('findings')) is int
+            and scan['findings'] == len(native['results']) and sarif.get('version') == '2.1.0'
+            and isinstance(sarif.get('runs'), list) and sarif['runs'], 'isolated Semgrep reports differ')
+    # Semgrep findings remain advisory. Do not place these in PROD scanner reports.
+    return {'digests': hashes, 'worker': worker, 'semgrep': {key: scan[key] for key in
+            ('scanner_version', 'rules_sha256', 'files_scanned', 'findings')}}
+
+
+def bind_source_handoff(identity, source, version, env):
+    pipeline = source / 'Jenkinsfile'
+    configured = pipeline.is_file() and b'restrictedAppDevelop' in pipeline.read_bytes()
+    handoff = HANDOFF in {stage['name'] for stage in identity['stages']}
+    require(configured == handoff == ('source_checkout' in identity) == ('source_handoff' in identity),
+            'isolated source evidence and checkout disagree')
+    if not configured:
+        return
+    checkout = identity['source_checkout']
+    receipt = identity['source_handoff']
+    script = pipeline.read_bytes()
+    pins = re.findall(rb"(?m)^\s*@Library\('jenkins-pipeline@([0-9a-f]{40})'\)\s*_\s*$", script)
+    require(len(re.findall(rb'@Library\b', script)) == 1 and pins == [checkout['library'].encode()]
+            and re.findall(rb'(?m)^\s*restrictedAppDevelop\(\)\s*$', script)
+            and checkout['commit'] == identity['commit'] == receipt['worker']['commit']
+            and receipt['worker']['version'] == version
+            and receipt['worker']['tree'] == run(['git', 'rev-parse', 'HEAD^{tree}'], source, env).strip(),
+            'isolated source checkout, version or Library mismatch')
+    rules = source / 'scripts/ci/semgrep-rules.yml'
+    versions = re.findall(rb'(?m)^semgrep==(\S+) --hash=', (source / WHEELS).read_bytes())
+    require(rules.resolve() == rules and rules.is_file() and rules.stat().st_size <= 2 << 20
+            and hashlib.sha256(rules.read_bytes()).hexdigest() == receipt['semgrep']['rules_sha256']
+            and versions == [receipt['semgrep']['scanner_version'].encode()], 'isolated Semgrep tool or rules differ')
+
+
 def completed_build(build, workflow, image_text, branch, number, release_text=None, candidate=None, lean=False):
     require(branch in {"develop", "prod"}, "unsupported branch")
     require(not lean or branch == "develop" and candidate is None, "lean evidence is develop-only")
@@ -78,9 +265,13 @@ def completed_build(build, workflow, image_text, branch, number, release_text=No
     require(build.get("building") is False and build.get("result") in results, "build not complete or eligible")
     require(workflow.get("status") in results and str(workflow.get("id")) == str(number),
             "workflow incomplete or wrong build")
+    isolated = source_checkout(build, workflow, lean)
     shas = {revision["SHA1"] for action in build.get("actions", [])
             if (revision := action.get("lastBuiltRevision"))
             for item in revision.get("branch", []) if item.get("name") in {branch, "origin/" + branch}}
+    if isolated:
+        require(not shas, 'mixed legacy and isolated product checkouts')
+        shas.add(isolated['commit'])
     require(len(shas) == 1, "ambiguous product checkout revision")
     commit = shas.pop()
     require(gate.SHA.fullmatch(commit), "invalid product checkout SHA")
@@ -91,8 +282,15 @@ def completed_build(build, workflow, image_text, branch, number, release_text=No
     compose_skipped = {'Dependency Scan', 'Image Scan', 'Harbor Vulnerability Report',
                        'Smoke Test', 'Deployment Verification — k3s'}
     stages = []
+    dependencies_seen = False
     semgrep_seen = False
     for stage in workflow.get("stages", []):
+        if stage['name'] == DEPENDENCIES:
+            require(not dependencies_seen and (lean or compose) and stage['status'] == 'SUCCESS',
+                    'unexpected, duplicate or unsuccessful Nexus stage')
+            dependencies_seen = True
+            stages.append({'name': DEPENDENCIES, 'result': 'SUCCESS'})
+            continue
         if stage['name'] == gate.SEMGREP_SAST_STAGE:
             require(not semgrep_seen, 'duplicate CI stage: Semgrep SAST')
             semgrep_seen = True
@@ -115,7 +313,7 @@ def completed_build(build, workflow, image_text, branch, number, release_text=No
             if stage['name'] == 'Continuous Delivery（持續交付）':
                 require(stage['status'] in {'SUCCESS', 'NOT_EXECUTED'}, 'failed lean delivery parent stage')
                 continue
-            require(stage['name'] in LEAN_STAGES and stage['status'] == 'SUCCESS',
+            require((stage['name'] in LEAN_STAGES or isolated and stage['name'] == HANDOFF) and stage['status'] == 'SUCCESS',
                     'unexpected or non-success lean stage: ' + stage['name'])
             stages.append({"name": stage["name"], "result": stage["status"]})
             continue
@@ -146,7 +344,8 @@ def completed_build(build, workflow, image_text, branch, number, release_text=No
                 "gate": "promotion", "branch": branch, "event": "branch", "trusted": True,
                 "job": gate.PRODUCT + "/develop", "build": number, "commit": commit,
                 "building": False, "post_complete": True, "result": "SUCCESS",
-                "completed_at": finished.isoformat(), "stages": stages, "reports": []}
+                "completed_at": finished.isoformat(), "stages": stages, "reports": [],
+                **({'source_checkout': isolated} if isolated else {})}
     image = key_values(image_text)
     require(image.get("APP_NAME") == gate.PRODUCT and image.get("BRANCH") == branch,
             "artifact product or branch mismatch")
@@ -182,7 +381,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # Never forward the Jenkins credential to another endpoint.
 
 
-def jenkins_get(base, suffix, *, max_xml_bytes=None):
+def jenkins_get(base, suffix, *, max_xml_bytes=None, max_bytes=None):
     parsed = urllib.parse.urlsplit(base)
     require(parsed.scheme in {"http", "https"} and parsed.hostname and not parsed.username,
             "invalid Jenkins API URL")
@@ -191,7 +390,7 @@ def jenkins_get(base, suffix, *, max_xml_bytes=None):
     with urllib.request.build_opener(NoRedirect).open(req, timeout=30) as response:
         if max_xml_bytes is not None:
             return xml_limits.read_limited(response, max_xml_bytes, gate.InvalidEvidence)
-        return response.read()
+        return response.read(max_bytes + 1) if max_bytes else response.read()
 
 
 def inspect(base, branch, number, candidate_root=None, lean=False):
@@ -204,6 +403,11 @@ def inspect(base, branch, number, candidate_root=None, lean=False):
     release = jenkins_get(base, prefix + "artifact/.pipeline/release-manifest.env").decode() if branch == "prod" and candidate_root is None else None
     candidate = json.loads(jenkins_get(base, prefix + 'artifact/.pipeline/candidate.json')) if candidate_root is not None else None
     result = completed_build(build, workflow, image, branch, number, release, candidate, lean)
+    if any(s['name'] == DEPENDENCIES for s in result['stages']):
+        raw = jenkins_get(base, prefix + 'artifact/' + RECEIPT_PATH, max_bytes=16384)
+        result['dependency_receipt'] = dependency_receipt(raw, result)
+        if 'source_checkout' in result:
+            result['source_handoff'] = source_handoff(base, prefix, build, result, raw)
     if candidate is not None:
         def fetch(record, *, junit=False):
             path = Path(record['path'])
@@ -239,6 +443,8 @@ def bind_source(identity, source, root):
             'develop source checkout must be clean')
     version = (source / 'VERSION').read_text().strip()
     require(re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version), 'invalid release version')
+    verify_dependency_inputs(identity, source)
+    bind_source_handoff(identity, source, version, env)
     evidence = dict(identity, version=version)
     root.mkdir(parents=True, exist_ok=True)
     save(root, 'evidence.json', evidence)
@@ -429,6 +635,7 @@ def scan(evidence, source, root, harbor_url):
     require(actual == evidence["commit"], "scanner checkout mismatch")
     require(not run(["git", "status", "--porcelain", "--untracked-files=all"], source, env).strip(),
             "scanner checkout must be clean")
+    verify_dependency_inputs(evidence, source)
     if evidence.get('mode') in gate.CANDIDATE_MODES:
         candidate_image(evidence, json.loads(run(['docker', 'image', 'inspect', evidence['immutable_image']], source, env)))
     root.mkdir(parents=True, exist_ok=True)
