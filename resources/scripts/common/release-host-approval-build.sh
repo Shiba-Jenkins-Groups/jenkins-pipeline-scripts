@@ -96,7 +96,12 @@ go version > "${workspace}/reports/go-version.txt"
 
 cd "${workspace}/library"
 for contract in release-gate release-deploy release-app-binding release-app-binding-rollback release-owner-predecessor release-recovery; do
-    python3 -B "resources/scripts/common/${contract}.test.py"
+    # The CLI tests launch child interpreters that do not inherit -B.
+    PYTHONDONTWRITEBYTECODE=1 python3 -B "resources/scripts/common/${contract}.test.py"
 done
-[[ -z "$(git status --porcelain)" ]]
+library_status="$(git status --porcelain)"
+if [[ -n "${library_status}" ]]; then
+    printf 'Library checkout changed during verification:\n%s\n' "${library_status}" >&2
+    exit 1
+fi
 cp "${workspace}/inputs/library-source.git.tar.gz" "${workspace}/outgoing/"
