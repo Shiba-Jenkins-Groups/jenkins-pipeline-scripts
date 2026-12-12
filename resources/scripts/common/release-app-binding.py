@@ -388,8 +388,12 @@ class NativeIO:
         finally:
             os.close(fd)
 
-    def resume(self, transaction):
+    def resume(self, transaction, *, expected_binary_sha256=None):
         require(not getattr(transaction, "_resume_bootstrap_submitted", False), "owner_resume_once_claim_exists")
+        # A signed native installation can replace the executable. An App
+        # binding refresh always resumes the same binary.
+        expected_binary = transaction.owner_before["binary_sha256"] if expected_binary_sha256 is None else expected_binary_sha256
+        require(isinstance(expected_binary, str) and SHA.fullmatch(expected_binary), "owner_resume_identity_mismatch")
         expected_uid = os.getuid()
         require(expected_uid > 0, "owner_resume_identity_mismatch")
         try:
@@ -468,7 +472,7 @@ class NativeIO:
                     require(current is not None or pinned_pid is None, "owner_resume_generation_changed")
                 if current is not None:
                     generation(current)
-                    require(current["binary_sha256"] == transaction.owner_before["binary_sha256"]
+                    require(current["binary_sha256"] == expected_binary
                             and current["kernel_path"] == transaction.config["executable"]
                             and current["uid_start"].split(maxsplit=1)[0] == str(expected_uid), "owner_resume_identity_mismatch")
                     owner_seen = True
