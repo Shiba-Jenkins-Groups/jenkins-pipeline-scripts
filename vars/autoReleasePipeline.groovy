@@ -632,6 +632,24 @@ python3 control/release-finalization.py --source prod/source --state-directory "
                 archiveArtifacts artifacts: 'finalization.json,prod/source/.pipeline/release-manifest.env', allowEmptyArchive: true
               }
             }
+            stage('Archive Nexus Product Delivery Evidence') {
+                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE', catchInterruptions: false,
+                    message: 'Nexus evidence archive incomplete; use archive-only backfill with the original signed receipts') {
+                    writeFile file: 'control/release-nexus-evidence.py',
+                        text: libraryResource('scripts/common/release-nexus-evidence.py')
+                    withCredentials([
+                        usernamePassword(credentialsId: config.nexusCredentials,
+                            usernameVariable: 'NEXUS_CRED_USR', passwordVariable: 'NEXUS_CRED_PSW'),
+                        file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
+                        withEnv(["NEXUS_BASE_URL=${config.nexusBaseUrl}", 'PYTHONDONTWRITEBYTECODE=1']) {
+                            sh '''python3 control/release-nexus-evidence.py \
+    --promotion promotion.json --finalization finalization.json \
+    --receipt-key-file "$RECEIPT_KEY_FILE" --output nexus-delivery-evidence.json'''
+                        }
+                    }
+                    archiveArtifacts artifacts: 'nexus-delivery-evidence.json', allowEmptyArchive: false
+                }
+            }
             stage('Authorize Deployment Handoff') {
                 withCredentials([file(credentialsId: config.approvalKeyCredentials, variable: 'APPROVAL_KEY_FILE'),
                                  file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
@@ -654,24 +672,6 @@ python3 control/release-promotion.py handoff --promotion promotion.json --finali
                         parameters: [text(name: 'SIGNED_RELEASE_REQUEST', value: readFile('deployment-request.json'))])
                     if (deployed.result != 'SUCCESS') { error('PROD runtime deployment failed; inspect its receipt') }
                     currentBuild.description = "prod ${promotion.payload.merge_commit.take(12)}; deploy #${deployed.number}"
-                }
-                stage('Archive Nexus Product Delivery Evidence') {
-                    catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE', catchInterruptions: false,
-                        message: 'Nexus evidence archive incomplete; use archive-only backfill with the original signed receipts') {
-                        writeFile file: 'control/release-nexus-evidence.py',
-                            text: libraryResource('scripts/common/release-nexus-evidence.py')
-                        withCredentials([
-                            usernamePassword(credentialsId: config.nexusCredentials,
-                                usernameVariable: 'NEXUS_CRED_USR', passwordVariable: 'NEXUS_CRED_PSW'),
-                            file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
-                            withEnv(["NEXUS_BASE_URL=${config.nexusBaseUrl}", 'PYTHONDONTWRITEBYTECODE=1']) {
-                                sh '''python3 control/release-nexus-evidence.py \
-    --promotion promotion.json --finalization finalization.json \
-    --receipt-key-file "$RECEIPT_KEY_FILE" --output nexus-delivery-evidence.json'''
-                            }
-                        }
-                        archiveArtifacts artifacts: 'nexus-delivery-evidence.json', allowEmptyArchive: false
-                    }
                 }
             } finally {
                 if (normalRelease && deployed != null) {

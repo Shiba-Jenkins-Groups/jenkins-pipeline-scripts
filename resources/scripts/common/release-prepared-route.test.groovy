@@ -31,9 +31,10 @@ def run = { String mode, Map options = [:] ->
     binding.setVariable('withEnv', { List values, Closure body -> calls.addAll(values.collect { it.toString() }); body() })
     binding.setVariable('stage', { String name, Closure body -> calls << name; body() })
     binding.setVariable('pwd', { -> '/fixture/workspace' })
-    ['usernamePassword', 'file', 'text', 'string', 'checkout', 'writeFile', 'archiveArtifacts'].each { name ->
+    ['usernamePassword', 'file', 'text', 'string', 'checkout', 'writeFile', 'publishHTML'].each { name ->
         binding.setVariable(name, { Map values -> values })
     }
+    binding.setVariable('archiveArtifacts', { Map values -> calls << 'artifact:' + values.artifacts })
     binding.setVariable('libraryResource', { String path ->
         def resource = new File(root, 'resources/' + path)
         assert resource.isFile()
@@ -64,10 +65,29 @@ def run = { String mode, Map options = [:] ->
         }
         throw new IllegalStateException('Unexpected fixture file ' + path)
     })
-    binding.setVariable('sh', { String command -> calls << command })
+    binding.setVariable('sh', { String command ->
+        calls << command
+        if (options.archiveFails && command.contains('python3 control/release-nexus-evidence.py')) {
+            throw new IllegalStateException('fixture Nexus archive unavailable')
+        }
+        if (options.finalizationFails && command.contains('python3 control/release-finalization.py')) {
+            throw new IllegalStateException('fixture finalization failed')
+        }
+    })
     binding.setVariable('deleteDir', { -> calls << 'cleanup' })
-    binding.setVariable('catchError', { Map settings, Closure ignored -> })
-    binding.setVariable('build', { Map request -> calls << 'build:' + request.job; [result: 'SUCCESS', number: 45] })
+    binding.setVariable('catchError', { Map settings, Closure body ->
+        try {
+            body()
+        } catch (IllegalStateException failure) {
+            assert settings.buildResult == 'SUCCESS' && settings.stageResult == 'UNSTABLE'
+            assert settings.catchInterruptions == false
+            calls << 'unstable:' + failure.message
+        }
+    })
+    binding.setVariable('build', { Map request ->
+        calls << 'build:' + request.job
+        [result: request.job == deployment && options.deployFails ? 'FAILURE' : 'SUCCESS', number: 45]
+    })
     try {
         new GroovyShell(binding).parse(new File(root, 'vars/autoReleasePipeline.groovy')).call(config + (options.config ?: [:]))
     } catch (IllegalStateException problem) {
@@ -82,6 +102,7 @@ assert prepare.calls.any { it.endsWith(' --configuration-only') }
 assert prepare.calls.contains('Seal Candidate for Later Authorized Deployment')
 assert prepare.calls.contains('build:' + product + '/prod')
 assert !prepare.calls.contains('Finalize Revalidated PROD Candidate')
+assert !prepare.calls.contains('Archive Nexus Product Delivery Evidence')
 assert !prepare.calls.contains('Authorize Deployment Handoff')
 assert !prepare.calls.contains('build:' + deployment)
 
@@ -130,3 +151,39 @@ def unauthorized = run('prepare', [user: 'other'])
 assert unauthorized.errors == ['Normal release requires one authorized user, exact develop build and full commit']
 assert !unauthorized.calls
 println 'Prepared coordinator route: 10 cases passed.'
+
+def assertArchiveBeforeHandoff = { calls ->
+    def finalized = calls.indexOf('Finalize Revalidated PROD Candidate')
+    def archived = calls.indexOf('Archive Nexus Product Delivery Evidence')
+    def handoff = calls.indexOf('Authorize Deployment Handoff')
+    def owner = calls.indexOf('build:' + deployment)
+    assert finalized >= 0 && finalized < archived && archived < handoff && handoff < owner
+    def cmd = calls.find { it.contains('python3 control/release-nexus-evidence.py') }
+    assert cmd.contains('--promotion promotion.json --finalization finalization.json')
+    assert !cmd.contains('deployment-request.json') && !cmd.contains('runtime-receipt.json')
+}
+
+['', 'resume'].each { mode ->
+    def delivered = run(mode)
+    assert !delivered.errors
+    assertArchiveBeforeHandoff(delivered.calls)
+    assert delivered.calls.indexOf('artifact:nexus-delivery-evidence.json') in
+        (delivered.calls.indexOf('Archive Nexus Product Delivery Evidence') + 1)..<delivered.calls.indexOf('Authorize Deployment Handoff')
+
+    def ownerUnavailable = run(mode, [deployFails: true])
+    assert ownerUnavailable.errors == ['PROD runtime deployment failed; inspect its receipt']
+    assertArchiveBeforeHandoff(ownerUnavailable.calls)
+    assert ownerUnavailable.calls.contains('artifact:nexus-delivery-evidence.json')
+
+    def archiveUnavailable = run(mode, [archiveFails: true])
+    assert !archiveUnavailable.errors
+    assertArchiveBeforeHandoff(archiveUnavailable.calls)
+    assert archiveUnavailable.calls.contains('unstable:fixture Nexus archive unavailable')
+    assert !archiveUnavailable.calls.contains('artifact:nexus-delivery-evidence.json')
+
+    def finalizationUnavailable = run(mode, [finalizationFails: true])
+    assert finalizationUnavailable.errors == ['fixture finalization failed']
+    assert !finalizationUnavailable.calls.contains('Archive Nexus Product Delivery Evidence')
+    assert !finalizationUnavailable.calls.contains('build:' + deployment)
+}
+println 'Nexus product archive route: 8 cases passed across normal and prepared-resume releases.'

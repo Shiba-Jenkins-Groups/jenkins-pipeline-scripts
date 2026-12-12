@@ -170,14 +170,15 @@ Detect stage 推導旗標注入 env，`ciPipeline.groovy` 的 `when` 與各腳�
 retention 由 cleanup policy 管理（`lastBlobUpdated > 90d`）。
 本地 release/backup 輪替已於 v1.15.0 退役。
 
-App 受控發布在原 owner 部署成功後，追加 `delivery-evidence-<SHA-256>.tar` 到同版 App
-執行檔所在的路徑。封存內含原始已簽章的 `promotion.json`、`finalization.json` 與一份
+App 受控發布在成品 finalization 成功後、簽發 owner 交付前，追加
+`delivery-evidence-<SHA-256>.tar` 到同版 App 執行檔所在的路徑。封存內含原始已簽章的
+`promotion.json`、`finalization.json` 與一份
 `SHA256SUMS`，可與同目錄的 App 執行檔一起核對。不收錄部署請求、主機核准或 runtime receipt。
 固定路徑上的 App 執行檔先驗 SHA-256，再寫入並讀回封存；遇到不同內容時保留現有資產。
 已驗簽的 `nexus-delivery-evidence.json` 記錄本次產品成品與封存的地址和指紋。
 
-只有這個封存階段失敗時會標為 `UNSTABLE`。既有簽章、資安 gate 和已完成的部署結果
-仍使用原始收據。補歸檔由受控 Jenkins 使用原成功發布的兩份收據、既有 Nexus
+歸檔失敗時該階段標為 `UNSTABLE`，受控簽章交付仍可繼續。產品歸檔及 owner 部署
+各自出具回執。補歸檔由受控 Jenkins 使用原成功 finalization 的兩份收據、既有 Nexus
 寫入憑證與簽章驗證金鑰，呼叫 `release-nexus-evidence.py` 重核原始 App 執行檔和簽章。
 同內容可安全重跑，並可另產出讀回回執。`raw-artifacts` 依本節的 `Disable redeploy` 和留存政策管理。
 
