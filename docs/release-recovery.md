@@ -75,6 +75,77 @@ Failure preserves the new attempt too; rollback remains separately authorized.
 If the one-hour original evidence window expires, stop. This lane does not
 refresh timestamps or permit rebuilding an already finalized version.
 
+## Restore the narrow predecessor of a failed provisional App
+
+`prodProvisionalRollbackPipeline` is an independent incident entry for the
+signed `owner-startup-verification-v1` deployment contract. Prepare the trusted
+job `shiba-release-automation/shiba-go-ditch-api-project-prod-provisional-rollback`
+with triggers absent and disabled until reviewed. Pin the Shared Library and
+`libraryRevision` to the same approved commit. Use the existing App deployment
+macOS node, exact Docker engine, deployment state directory, App release receipt
+credential, and read-only App SCM credential. The job has a single configured
+incident approver and requires exactly that manual Jenkins user cause. The
+automatic coordinator and ordinary production job never dispatch this entry.
+
+Before the first native Owner cutover, its authorized installer calls
+`release-owner-predecessor.py` under the existing lifecycle and native locks.
+The installer checks the approved installed baseline and preserves its private
+`handoff-owner-baseline-<snapshot_id>` under the native root. Retain the
+published `snapshot_id` and `binary_sha256` from its cutover receipt and retain
+the exact installed predecessor artifacts. Preserve the previous App's signed
+deployment request, its signed successful runtime receipt, and the exact
+registry digest already present in the managed Docker engine. If that Owner
+uses legacy signed oMLX enforcement, preserve a currently valid online Nexus
+approval and revocation record until the rollback window closes. Recovery
+verifies the prior Owner's actual configured policy before starting the App.
+
+After an incident, this job accepts only an explicitly authorized review of a
+failure in `finalize`, where the candidate has the committed provisional
+binding and runtime persistence has yet to occur. Authorization must identify
+the exact failed and prior successful App, compatible DB migration outcome,
+independently verified exported snapshot, and exclusive writer. An uncertain
+writer, incompatible migration, or lack of verified backup stops this route.
+
+The text parameter `INCIDENT_REVIEW_JSON` is a schema version 1 object with kind
+`app-provisional-rollback-operator-review`. Its other fields are:
+
+| Field | Reviewed value |
+| --- | --- |
+| `authorized_by`, `operation_id` | Configured incident operator and a newly authorized UUID v4. |
+| `failed_receipt`, `previous_receipt`, `previous_request` | Exact signed original Owner FAILED receipt, prior Owner SUCCESS receipt, and historical deployment request that produced the prior SUCCESS. |
+| `migration` | `disposition` equal to `prior-image-compatible` and `evidence_sha256` of the reviewed compatibility evidence. |
+| `writer` | `status` equal to `exclusive-candidate`, `engine_id`, exact failed `container_id`, and `evidence_sha256` of the writer review. |
+| `backup` | Exact inactive export `path`, its byte `sha256`, and `verification_evidence_sha256` of its completed verification. |
+| `holder` | Recorded provisional Owner `pid`, `kernel_path`, `binary_sha256`, and `uid_start` from that transaction's `owner-resumed.json`. |
+| `owner` | Exact predecessor `snapshot_id` and `binary_sha256` from the authorized native Owner cutover receipt. |
+| `binding_evidence` | Raw SHA-256 pins of the exact `BACKUP_FILES` in [`release-app-binding-rollback.py`](../resources/scripts/common/release-app-binding-rollback.py), plus `candidate-state.json` and `consumer-job.json`. The latter are the live candidate resource intent and admitted consumer job for that transaction. The review contains hashes only for these native records. |
+
+The string parameters are `EXPECTED_OPERATION_ID` and `EXPECTED_REVIEW_SHA256`.
+Compute the latter over the complete reviewed JSON using the same canonical
+encoding as the release gate. The SHA-256 presented for incident approval and
+supplied to Jenkins must identify the same review.
+
+```sh
+python3 -c 'import sys,json,hashlib; print(hashlib.sha256(json.dumps(json.load(sys.stdin),sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()).hexdigest())' < operator-review.json
+```
+
+The managed job qualifies the signed source evidence and exact private files
+before issuing a grant valid for at most fifteen minutes. It checks out only
+the failed signed deployment's source and runs the existing rollback under
+the App lifecycle and native resource locks. The rollback checks that there
+is no competing writer, stops the exact failed candidate, prepares the prior
+App stopped, and restores and verifies the exact prior native Owner before
+starting that App. It only accepts a final signed receipt with the restored
+App identity, Docker health, heartbeat 200, and predecessor verification. An
+attempt is consumed once per provisional transaction, including after failure.
+Any uncertain outcome retains the incident evidence for separate review.
+
+This route performs no App rebuild, automatic rollback, automatic retry,
+database restore, or oMLX stop/start. Jenkins archives signed qualification,
+rollback receipt and any public native failure receipt. The input and temporary
+grant are confined to the protected job and its disposable workspace. Ordinary
+releases and their retry and disaster rebuild entries use their existing paths.
+
 ## Published PROD disaster rebuild (2026-09-16)
 
 An explicitly authorized operator may submit `REBUILD_PROD_COMMIT` and
