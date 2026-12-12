@@ -30,7 +30,7 @@ def call(String commit) {
                         steps {
                             sh '''#!/bin/bash
                                 set -euo pipefail
-                                bash .pipeline/scripts/detect.sh | grep -qx LANGUAGE=go
+                                bash .pipeline/scripts/detect.sh | grep -x LANGUAGE=go >/dev/null
                                 source .pipeline/scripts/common/branch-policy.sh
                                 derive_branch_policy develop
                                 [[ "$POLICY_NAME" == develop && "$PIPELINE_TRUST" == trusted ]]
