@@ -60,7 +60,7 @@ def simulate = { Map options = [:] ->
         calls << 'read:' + path
         if (path == 'identity.json') {
             return JsonOutput.toJson([commit: commit, version: '1.1.17', digest: 'sha256:' + 'c' * 64,
-                library_revision: options.wrongRevision ? 'd' * 40 : revision,
+                schema_version: 2, library_revision: options.wrongRevision ? 'd' * 40 : revision,
                 coordinator_build: options.wrongCoordinator ? 199 : 200,
                 kind: options.repair && !options.wrongVerifiedKind ? 'app-binding-repair' : 'deployment'])
         }
@@ -86,7 +86,17 @@ def simulate = { Map options = [:] ->
             assert written['control/release-app-binding.py']
             assert written['control/release-deploy.py']
             calls << 'inspect-signed-request'
+        } else if (script.contains('release-image-preload.py')) {
+            assert written['control/release-image-preload.py']
+            assert calls.contains('inspect-signed-request') && calls.contains('checkout-exact-source')
+            assert credentials.last() == ['fixture-receipt', 'fixture-harbor-read']
+            assert script.contains('--output image-preload.json')
+            assert !script.contains('PRELOAD_HARBOR_PASSWORD')
+            calls << 'preload'
+            if (options.preloadFailure) { throw new IllegalStateException('preload rejected') }
         } else if (script.contains('release-deploy.py deploy')) {
+            assert script.contains('--preload-receipt image-preload.json') == calls.contains('preload')
+            assert !credentials.last().contains('fixture-harbor-read')
             assert written['control/release-app-binding.py'] ==
                 new File(root, 'resources/scripts/common/release-app-binding.py').getText('UTF-8')
             assert calls.contains('inspect-signed-request') && calls.contains('checkout-exact-source')
@@ -98,7 +108,7 @@ def simulate = { Map options = [:] ->
     })
     def failed = false
     try {
-        new GroovyShell(binding).parse(new File(root, 'vars/prodDeploymentPipeline.groovy')).call(config)
+        new GroovyShell(binding).parse(new File(root, 'vars/prodDeploymentPipeline.groovy')).call(config + (options.overrides ?: [:]))
     } catch (IllegalStateException expected) {
         failed = true
     }
@@ -168,6 +178,33 @@ def wrongCoordinator = simulate(repair: true, wrongCoordinator: true)
 assert wrongCoordinator.failed && wrongCoordinator.calls.contains('inspect-signed-repair')
 assert !wrongCoordinator.calls.contains('native-binding-maintenance')
 assert !wrongCoordinator.calls.contains('checkout-exact-source') && !wrongCoordinator.calls.contains('normal-deploy')
+tests++
+
+def enabledPreload = [imagePreload: true, harborPullCredentials: 'fixture-harbor-read']
+def preload = simulate(overrides: enabledPreload)
+assert !normal.calls.contains('preload') && !normal.credentials.flatten().contains('fixture-harbor-read')
+assert !preload.failed && preload.calls.count('preload') == 1
+assert preload.calls.indexOf('preload') < preload.calls.indexOf('normal-deploy')
+assert preload.archives[-1].artifacts.tokenize(',').contains('image-preload.json')
+tests++
+
+def rejected = simulate(overrides: enabledPreload, preloadFailure: true)
+assert rejected.failed && rejected.calls.contains('preload') && !rejected.calls.contains('normal-deploy')
+tests++
+
+[null, 'fixture-scm', 'fixture-receipt'].each { invalid ->
+    def missingPull = simulate(overrides: [imagePreload: true, harborPullCredentials: invalid])
+    assert missingPull.failed && !missingPull.calls.contains('preload') && !missingPull.calls.contains('normal-deploy')
+    tests++
+}
+
+def wrongFlag = simulate(overrides: [imagePreload: 'true', harborPullCredentials: 'fixture-harbor-read'])
+assert wrongFlag.failed && !wrongFlag.calls.contains('preload') && !wrongFlag.calls.contains('normal-deploy')
+tests++
+
+def repairNoPull = simulate(overrides: enabledPreload, repair: true)
+assert !repairNoPull.failed && !repairNoPull.calls.contains('preload')
+assert !repairNoPull.credentials.flatten().contains('fixture-harbor-read')
 tests++
 
 println "Normal App binding owner route: ${tests} offline contracts passed"

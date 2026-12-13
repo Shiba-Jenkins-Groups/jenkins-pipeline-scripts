@@ -229,6 +229,39 @@ class Deployment(unittest.TestCase):
             self.execute('again.json')
         self.assertEqual(process.call_count, 1)
 
+    def test_wrong_preload_signature_stops_before_claim_and_binding(self):
+        process = self.execution_patches()
+        state = runner.control.State(self.root / 'state')
+        with self.assertRaisesRegex(ValueError, 'invalid receipt signature'):
+            runner.execute(self.signed(), self.key, self.root, self.root, state, 'fake-engine', self.now,
+                           self.root / 'receipt.json', preload=runner.control.sign({}, b'x' * 32))
+        self.assertFalse(state.exists(self.commit))
+        self.binding_begin.assert_not_called()
+        process.assert_not_called()
+
+    def test_deployment_records_verified_preload_evidence(self):
+        self.image['Id'] = 'sha256:' + 'f' * 64
+        self.request['library_revision'] = 'd' * 40
+        prior = {'image_id': self.container['Image']}
+        signed = self.signed()
+        proof = runner.control.sign(dict(
+            schema_version=1, kind='owner-image-preload', status='SUCCESS', action='pulled',
+            product=self.product, target_engine_id='fake-engine', library_revision=self.request['library_revision'],
+            request_sha256=hashlib.sha256(runner.gate.canonical(signed)).hexdigest(),
+            image=self.request['image'], image_id=self.image['Id'], previous=prior,
+            verified_at=self.now.isoformat()), self.key)
+        process = self.execution_patches()
+        with patch.object(runner, 'retained_image', return_value=prior) as verify_old:
+            signed_result = runner.execute(signed, self.key, self.root, self.root,
+                runner.control.State(self.root / 'state'), 'fake-engine', self.now, self.root / 'receipt.json',
+                preload=proof)
+        result = runner.control.verify(signed_result, self.key)
+        self.assertEqual(result['image_preload_sha256'], hashlib.sha256(runner.gate.canonical(proof)).hexdigest())
+        self.assertEqual(result['status'], 'SUCCESS')
+        self.assertFalse(result['automatic_rollback'])
+        verify_old.assert_called_once()
+        process.assert_called_once()
+
     def test_busy_native_binding_blocks_before_claim_or_container_mutation(self):
         process = self.execution_patches()
         self.binding_begin.side_effect = ValueError('binding resource busy')

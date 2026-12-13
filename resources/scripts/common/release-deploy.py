@@ -425,7 +425,50 @@ def owner_env(request, runtime, fd):
                 SHIBA_LIFECYCLE_LOCK_FD=str(fd), PYTHONDONTWRITEBYTECODE="1")
 
 
-def execute(signed, key, source, runtime, state, engine_id, now, output):
+def retained_image(previous, runtime, state, key, engine_id):
+    """Bind retained rollback bytes to the prior successful receipt and the live App."""
+    require(run(["docker", "info", "--format", "{{.ID}}"]) == engine_id and engine_id,
+            "retained image engine mismatch")
+    require(previous["State"].get("Health", {}).get("Status") == "healthy"
+            and SHA256.fullmatch(previous["Id"]) and gate.DIGEST.fullmatch(previous["Image"]),
+            "prior runtime is not healthy or immutable")
+    images = docker_json("image", "inspect", previous["Image"])
+    require(len(images) == 1 and images[0]["Id"] == previous["Image"], "prior image unavailable")
+    commit = images[0]["Config"]["Labels"]["org.opencontainers.image.revision"]
+    require(gate.SHA.fullmatch(commit) and state.exists(commit), "prior deployment receipt missing")
+    prior = control.verify(state.read(commit), key)
+    observed = prior["observed"]
+    require(prior["kind"] == "runtime-deployment" and prior["status"] == "SUCCESS"
+            and prior["product"] == gate.PRODUCT and prior["commit"] == commit
+            and prior.get("target_engine_id", engine_id) == engine_id
+            and observed["container_id"] == previous["Id"] and observed["image_id"] == previous["Image"]
+            and observed["compose_project"] == PROJECT and observed["heartbeat"] == 200
+            and all(prior[k] == observed[k] for k in ("commit", "version", "digest"))
+            and gate.DIGEST.fullmatch(prior["digest"]) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", prior["version"]),
+            "retained image differs from prior signed deployment")
+    image = f"localhost:9290/{gate.PRODUCT}/prod/{prior['version']}@{prior['digest']}"
+    require_rollback_app_ref(runtime, image)
+    require(image_identity(dict(prior, image=image)) == previous["Image"], "prior image changed")
+    return dict(container_id=previous["Id"], image_id=previous["Image"], image=image, commit=commit)
+
+
+def verify_preload(receipt, signed, key, image_id, previous, runtime, state, engine_id):
+    proof = control.verify(receipt, key)
+    request = request_identity(signed, key, dt.datetime.now(dt.timezone.utc))
+    require(request["schema_version"] == 2 and "recovery" not in request and "mode" not in request
+            and proof["schema_version"] == 1 and proof["kind"] == "owner-image-preload"
+            and proof["status"] == "SUCCESS" and proof["action"] in ("pulled", "reused")
+            and proof["product"] == gate.PRODUCT and proof["target_engine_id"] == engine_id
+            and proof["library_revision"] == request["library_revision"]
+            and proof["request_sha256"] == hashlib.sha256(gate.canonical(signed)).hexdigest()
+            and proof["image"] == request["image"] and proof["image_id"] == image_id
+            and image_id != previous["Image"]
+            and gate.timestamp(request["created_at"]) <= gate.timestamp(proof["verified_at"]) <= dt.datetime.now(dt.timezone.utc)
+            and proof["previous"] == retained_image(previous, runtime, state, key, engine_id),
+            "invalid or stale signed image preload receipt")
+
+
+def execute(signed, key, source, runtime, state, engine_id, now, output, *, preload=None):
     request = request_identity(signed, key, now)
     require(sys.platform == "darwin", "runtime runner must be on the configured macOS owner host")
     require(runtime.is_absolute() and runtime.resolve() == runtime and runtime.is_dir(), "invalid fixed runtime root")
@@ -478,6 +521,8 @@ def execute(signed, key, source, runtime, state, engine_id, now, output):
             previous = missing_runtime(containers(), runtime) if rebuilding else target_container(containers(), runtime)
             no_host_writer(runtime)
             image_id = image_identity(request)
+            if preload is not None:
+                verify_preload(preload, signed, key, image_id, previous, runtime, state, engine_id)
             if startup_contract:
                 require(previous["Image"] != image_id, "phased deployment candidate is already active; reconcile before deployment")
             if recovering:
@@ -499,6 +544,8 @@ def execute(signed, key, source, runtime, state, engine_id, now, output):
                       "commit": request["commit"], "version": request["version"], "digest": request["digest"],
                       "previous_container_id": previous["Id"], "previous_image_id": previous["Image"],
                       "started_at": now.isoformat(), "automatic_rollback": False}
+            if preload is not None:
+                record["image_preload_sha256"] = hashlib.sha256(gate.canonical(preload)).hexdigest()
             backup_root = runtime / "data/backups/prod-predeploy"
             before = {p.name for p in backup_root.iterdir()} if backup_root.is_dir() else set()
             record.update(library_revision=request.get("library_revision"), deployment_script_revision=request["commit"],
@@ -810,7 +857,10 @@ def main():
     parser.add_argument("--state-directory", type=Path)
     parser.add_argument("--docker-engine-id")
     parser.add_argument("--library-revision")
+    parser.add_argument("--preload-receipt", type=Path)
     args = parser.parse_args()
+    if args.preload_receipt and args.command != "deploy":
+        parser.error("image preload receipts only apply to normal deployment")
     try:
         signed, key, now = json.loads(args.request.read_bytes()), args.key_file.read_bytes(), dt.datetime.now(dt.timezone.utc)
         if args.command == "inspect":
@@ -824,8 +874,12 @@ def main():
             execute_provisional_rollback(signed, key, args.source, args.runtime_root, control.State(args.state_directory),
                                          args.docker_engine_id, args.library_revision, now, args.output)
         else:
+            proof = None
+            if args.preload_receipt:
+                proof = json.loads(args.preload_receipt.read_bytes())
+                require(isinstance(proof, dict), "missing signed image preload receipt")
             execute(signed, key, args.source, args.runtime_root, control.State(args.state_directory),
-                    args.docker_engine_id, now, args.output)
+                    args.docker_engine_id, now, args.output, preload=proof)
     except Exception as exc:
         public_binding = getattr(exc, 'receipt', None)
         if isinstance(public_binding, dict):

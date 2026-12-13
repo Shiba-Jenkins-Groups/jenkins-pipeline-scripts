@@ -13,6 +13,9 @@ def call(Map config = [:]) {
     def product = 'shiba-go-ditch-api-project'
     def releaseFolder = 'shiba-release-automation'
     if (config.enabled != true) { error('PROD deployment is not enabled') }
+    if (config.containsKey('imagePreload') && !(config.imagePreload instanceof Boolean)) {
+        error('Managed image preload requires a literal boolean')
+    }
     ['nodeLabel', 'runtimeRoot', 'stateDirectory', 'dockerEngineId', 'receiptKeyCredentials', 'scmCredentials', 'libraryRevision'].each { key ->
         if (!config[key]?.toString()?.trim()) { error("Missing trusted deployment configuration: ${key}") }
     }
@@ -144,6 +147,29 @@ def call(Map config = [:]) {
                                     credentialsId: config.scmCredentials]]])
                         }
                     }
+                    def preload = config.imagePreload == true && identity.schema_version == 2 &&
+                        identity.kind == 'deployment' && !identity.containsKey('recovery') && !identity.containsKey('mode')
+                    if (preload) {
+                        if (!config.harborPullCredentials?.toString()?.trim() ||
+                                config.harborPullCredentials in [config.scmCredentials, config.receiptKeyCredentials]) {
+                            error('Managed image preload requires separate Harbor read credentials')
+                        }
+                        stage('Preload Signed Harbor Digest on Target Owner') {
+                            writeFile file: 'control/release-image-preload.py',
+                                text: libraryResource('scripts/common/release-image-preload.py')
+                            withCredentials([file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE'),
+                                usernamePassword(credentialsId: config.harborPullCredentials,
+                                    usernameVariable: 'PRELOAD_HARBOR_USER', passwordVariable: 'PRELOAD_HARBOR_PASSWORD')]) {
+                                withEnv(["RELEASE_RUNTIME_ROOT=${config.runtimeRoot}", "RELEASE_STATE=${config.stateDirectory}",
+                                         "RELEASE_ENGINE=${config.dockerEngineId}", "PRELOAD_LIBRARY=${config.libraryRevision}",
+                                         'PYTHONDONTWRITEBYTECODE=1']) {
+                                    sh '''python3 control/release-image-preload.py --request request.json --key-file "$RECEIPT_KEY_FILE" \
+    --runtime-root "$RELEASE_RUNTIME_ROOT" --state-directory "$RELEASE_STATE" --docker-engine-id "$RELEASE_ENGINE" \
+    --library-revision "$PRELOAD_LIBRARY" --output image-preload.json'''
+                                }
+                            }
+                        }
+                    }
                     stage('Locked PROD Deployment and Runtime Verification') {
                         withCredentials([file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE'),
                             usernamePassword(credentialsId: config.scmCredentials,
@@ -154,7 +180,7 @@ def call(Map config = [:]) {
                                 sh '''chmod 700 "$GIT_ASKPASS"
 python3 control/release-deploy.py deploy --request request.json --key-file "$RECEIPT_KEY_FILE" \
     --source source --runtime-root "$RELEASE_RUNTIME_ROOT" --state-directory "$RELEASE_STATE" \
-    --docker-engine-id "$RELEASE_ENGINE" --output runtime-receipt.json'''
+    --docker-engine-id "$RELEASE_ENGINE" --output runtime-receipt.json''' + (preload ? ' --preload-receipt image-preload.json' : '')
                             }
                         }
                     }
@@ -164,6 +190,7 @@ python3 control/release-deploy.py deploy --request request.json --key-file "$REC
                 } finally {
                     def artifacts = 'request.json,identity.json,runtime-receipt.json,app-binding-failure.json'
                     if (committed105) { artifacts += ',binding-105-history.json' }
+                    if (config.imagePreload == true) { artifacts += ',image-preload.json' }
                     archiveArtifacts artifacts: artifacts, allowEmptyArchive: true
                 }
             }
