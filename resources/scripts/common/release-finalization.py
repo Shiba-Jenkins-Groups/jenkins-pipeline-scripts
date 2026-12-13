@@ -42,9 +42,16 @@ def finalize(evidence, policy, root, source, state, key, now, approval=None, app
     require(control.git(source, 'remote', 'get-url', 'origin') == control.REMOTE, 'finalization remote mismatch')
     require(control.git(source, 'rev-parse', 'HEAD') == evidence['commit'] and not control.git(source, 'status', '--porcelain'), 'finalization checkout mismatch')
     # Bind the archived bytes to the image that passed the digest scans.
-    image_result = subprocess.run(['docker', 'image', 'inspect', evidence['immutable_image']], capture_output=True, text=True, timeout=30)
-    require(image_result.returncode == 0, 'candidate image unavailable')
-    images = json.loads(image_result.stdout)
+    reader = importlib.util.spec_from_file_location('finalization_evidence', Path(__file__).with_name('release-evidence.py'))
+    adapter = importlib.util.module_from_spec(reader)
+    reader.loader.exec_module(adapter)
+    mode = adapter.isolated_transport()
+    if mode:
+        images = mode.verified(evidence)
+    else:
+        image_result = subprocess.run(['docker', 'image', 'inspect', evidence['immutable_image']], capture_output=True, text=True, timeout=30)
+        require(image_result.returncode == 0, 'candidate image unavailable')
+        images = json.loads(image_result.stdout)
     require(len(images) == 1 and evidence['immutable_image'] in images[0]['RepoDigests'], 'candidate image digest mismatch')
     labels = images[0]['Config']['Labels']
     require(labels.get('app.artifact.sha256') == evidence['artifact']['sha256']

@@ -123,18 +123,43 @@ def call(Map config = [:]) {
         error('Select a completed develop build and its full commit to authorize a normal release')
     }
 
+    def isolated = config.builderLabel == 'shiba-app-release-coordinator'
+    if (isolated && config.harborApiUrl != 'http://host.docker.internal:9290') {
+        error('Unexpected isolated Harbor endpoint')
+    }
     node(config.builderLabel.toString()) {
+      if (isolated != (env.NODE_NAME == 'shiba-app-release-coordinator')) {
+          error('Wrong coordinator worker')
+      }
+      withEnv(isolated ? ['SHIBA_APP_TRANSPORT=registry-v1'] : []) {
         dir("auto-release-${env.BUILD_NUMBER}") {
           try {
             def root = pwd()
             def control = "${root}/control"
+            // Pull is isolated from scan/write credentials and all signing operations.
+            def fetchCandidate = { String identity ->
+                if (isolated) {
+                    withCredentials([usernamePassword(credentialsId: 'shiba-app-release-harbor-pull',
+                          usernameVariable: 'REGISTRY_USER', passwordVariable: 'REGISTRY_PASSWORD')]) {
+                        withEnv(["ISOLATED_IDENTITY=${identity}"]) {
+                            sh 'python3 -IB control/release-isolated.py --identity "$ISOLATED_IDENTITY"'
+                        }
+                    }
+                }
+            }
             stage('Load Trusted Release Controls') {
                 ['release-gate.py', 'release-evidence.py', 'xml_limits.py', 'release-promotion.py', 'release-preflight.py',
                  'release-finalization.py', 'release-finalize.sh', 'error-handler.sh', 'nexus-upload.sh', 'git-tag.sh',
                  'harbor-vulnerability-report.py', 'release-askpass.sh', 'release-recovery.py', 'release-rebuild.py',
-                 'scanner-db-manager.py',
+                 'scanner-db-manager.py', 'release-isolated.py', 'release-registry.py',
                  'release-deploy.py', 'release-app-binding.py', 'release-binding-repair.py'].each { name ->
                     writeFile file: "control/${name}", text: libraryResource("scripts/common/${name}")
+                }
+                if (isolated && !(bindingRepair || committed105)) {
+                    withCredentials([usernamePassword(credentialsId: 'shiba-app-release-harbor-pull',
+                          usernameVariable: 'REGISTRY_USER', passwordVariable: 'REGISTRY_PASSWORD')]) {
+                        sh 'set +x; test -n "$REGISTRY_USER" && test -n "$REGISTRY_PASSWORD"'
+                    }
                 }
                 if (prepareOnly || resumePrepared) {
                     writeFile file: 'control/release-prepared.py', text: libraryResource('scripts/common/release-prepared.py')
@@ -293,6 +318,7 @@ def call(Map config = [:]) {
                     }
                     def recovered = parseReleaseJson(readFile('recovery/recovery-identity.json'))
                     stage('Verify Existing Published Artifact') {
+                        fetchCandidate('recovery/prod/evidence/evidence.json')
                         dir('recovery-source') {
                             checkout([$class: 'GitSCM', branches: [[name: recovered.commit]],
                                 userRemoteConfigs: [[url: 'https://github.com/ShibaDev2026/shiba-go-ditch-api-project.git',
@@ -353,10 +379,11 @@ python3 control/release-recovery.py handoff --root recovery --source recovery-so
                     }
                     if (branch == 'prod') {
                         stage("${branch}: All Severity Scans") {
+                            fetchCandidate('prod/identity.json')
                             try {
                               withCredentials([usernamePassword(credentialsId: config.harborCredentials,
                                 usernameVariable: 'HARBOR_USER', passwordVariable: 'HARBOR_PASS')]) {
-                                sh '''python3 "$RELEASE_CONTROL/release-evidence.py" scan \
+                                sh '''python3 -IB "$RELEASE_CONTROL/release-evidence.py" scan \
                                     --identity "$RELEASE_PHASE/identity.json" --source "$RELEASE_PHASE/source" \
                                     --output "$RELEASE_PHASE/evidence" --harbor-url "$RELEASE_HARBOR_URL"'''
                               }
@@ -403,7 +430,7 @@ cp "$RELEASE_PHASE/review.json" "$RELEASE_PHASE/approval-request-review.json"'''
     "$RELEASE_PHASE/evidence/govulncheck.json" \
     "$RELEASE_PHASE/evidence/harbor.json" \
     "$RELEASE_PHASE/evidence/evidence.json"
-python3 "$RELEASE_CONTROL/release-evidence.py" scan \
+python3 -IB "$RELEASE_CONTROL/release-evidence.py" scan \
     --identity "$RELEASE_PHASE/identity.json" --source "$RELEASE_PHASE/source" \
     --output "$RELEASE_PHASE/evidence" --harbor-url "$RELEASE_HARBOR_URL"
 python3 "$RELEASE_CONTROL/release-promotion.py" review \
@@ -521,7 +548,11 @@ python3 control/release-rebuild.py handoff --root published --source prod/source
                 }
             }
             stage('Prepare Managed Release Prerequisites') {
-                sh 'python3 control/scanner-db-manager.py --local-cache "$HOME/.cache/shiba-release-trivy" --output scanner-db-receipt.json'
+                if (isolated) {
+                    sh 'python3 -IB control/scanner-db-manager.py --isolated --output scanner-db-receipt.json'
+                } else {
+                    sh 'python3 control/scanner-db-manager.py --local-cache "$HOME/.cache/shiba-release-trivy" --output scanner-db-receipt.json'
+                }
                 archiveArtifacts artifacts: 'scanner-db-receipt.json', allowEmptyArchive: false
             }
             if (resumePrepared) {
@@ -738,5 +769,6 @@ PY'''
             }
           }
         }
+      }
     }
 }

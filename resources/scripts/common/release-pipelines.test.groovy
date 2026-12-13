@@ -26,7 +26,7 @@ def simulate = { String filename, Map options = [:] ->
     def activeCredentials = []
     def binding = new Binding()
     def jobName = releaseFolder + '/' + product + (deploy ? '-prod-deploy' : '-auto-release')
-    binding.setVariable('env', [JOB_NAME: jobName, BUILD_NUMBER: '1',
+    binding.setVariable('env', [JOB_NAME: jobName, BUILD_NUMBER: '1', NODE_NAME: options.worker,
         BUILD_URL: 'http://jenkins.invalid/job/' + jobName.replace('/', '/job/') + '/1/'])
     def requested = options.containsKey('releaseParams') ? options.releaseParams :
         (deploy || options.recoveryParams ? [:] : releaseParams)
@@ -113,6 +113,11 @@ def simulate = { String filename, Map options = [:] ->
     binding.setVariable('libraryResource', { String name -> '# fake trusted resource' })
     binding.setVariable('sh', { Object script ->
         def command = script instanceof Map ? script.script.toString() : script.toString()
+        if (command.contains('release-isolated.py')) {
+            assert releaseEnv.SHIBA_APP_TRANSPORT == 'registry-v1'
+            assert activeCredentials == ['shiba-app-release-harbor-pull']
+            assert releaseEnv.ISOLATED_IDENTITY in ['prod/identity.json', 'recovery/prod/evidence/evidence.json']
+        }
         calls << command
         if (options.preflightFailure && command.contains('release-preflight.py')) {
             throw new IllegalStateException('fake invalid bound credential')
@@ -167,7 +172,7 @@ def simulate = { String filename, Map options = [:] ->
     def failure = null
     try {
         def pipeline = new GroovyShell(binding).parse(new File(root, 'vars/' + filename))
-        pipeline.call(config + (options.disabled ? [enabled: false] : [:]))
+        pipeline.call(config + (options.disabled ? [enabled: false] : [:]) + (options.trusted ?: [:]))
     } catch (IllegalStateException | InterruptedException expected) {
         failure = expected
     }
@@ -385,3 +390,23 @@ for (options in [[disabled: true], [wrongCause: true], [multipleCause: true], [f
     tests++
 }
 println "PASS: ${tests} offline Pipeline control-flow cases (not Jenkins CPS integration)"
+
+// A label-only move, missing pull role, wrong target or unintended fallback is never permitted.
+def dedicated = 'shiba-app-release-coordinator'
+def isolatedArgs = [worker: dedicated, trusted: [builderLabel: dedicated, harborApiUrl:'http://host.docker.internal:9290']]
+def isolatedRun = simulate('autoReleasePipeline.groovy', isolatedArgs)
+assert !isolatedRun.failed
+assert isolatedRun.calls.count { it.contains('control/release-isolated.py --identity') } == 1
+assert isolatedRun.calls.any { it.contains('scanner-db-manager.py --isolated') }
+assert !isolatedRun.calls.any { it.contains('scanner-db-manager.py --local-cache') }
+assert isolatedRun.credentialGroups.findAll { 'shiba-app-release-harbor-pull' in it }.every { it.size() == 1 }
+assert isolatedRun.calls.findIndexOf { it.contains('control/release-isolated.py --identity') } <
+    isolatedRun.calls.findIndexOf { it.contains('release-evidence.py" scan') }
+def isolatedRecovery = simulate('autoReleasePipeline.groovy', isolatedArgs + [recoveryParams:deploymentRecovery])
+assert !isolatedRecovery.failed && isolatedRecovery.calls.count { it.contains('control/release-isolated.py --identity') } == 1
+[[worker: dedicated], isolatedArgs + [worker:'ci-image-builder'],
+ isolatedArgs + [missingCredential: 'shiba-app-release-harbor-pull'],
+ isolatedArgs + [trusted: [builderLabel: dedicated, harborApiUrl:'http://wrong.invalid']]].each { arg ->
+    def check = simulate('autoReleasePipeline.groovy', arg)
+    assert check.failed && !check.calls.any { it.startsWith('build:') || it.contains('release-promotion.py promote') }
+}

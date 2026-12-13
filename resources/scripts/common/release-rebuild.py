@@ -152,9 +152,13 @@ def handoff(bundle, evidence, policy, root, source, key, now, author, engine, ap
     decision = gate.evaluate(evidence, policy, root, now, approval, approval_key)
     verify_source(source, evidence['commit'], evidence['version'])
     adapter = module('rebuild_image_adapter', 'release-evidence.py')
-    images = subprocess.run(['docker', 'image', 'inspect', evidence['immutable_image']], capture_output=True, text=True, timeout=30)
-    require(images.returncode == 0, 'rebuild candidate missing')
-    adapter.candidate_image(evidence, json.loads(images.stdout))
+    mode = adapter.isolated_transport()
+    if mode:
+        adapter.candidate_image(evidence, mode.verified(evidence))
+    else:
+        images = subprocess.run(['docker', 'image', 'inspect', evidence['immutable_image']], capture_output=True, text=True, timeout=30)
+        require(images.returncode == 0, 'rebuild candidate missing')
+        adapter.candidate_image(evidence, json.loads(images.stdout))
     raw = gate.verified_bytes(root, evidence['artifact'])
     require(evidence['artifact_name'] == f"{gate.PRODUCT}-prod-{evidence['version']}", 'wrong artifact name')
     base = os.environ['NEXUS_BASE_URL'].rstrip('/')

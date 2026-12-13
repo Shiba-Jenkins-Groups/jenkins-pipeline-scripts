@@ -233,9 +233,14 @@ def handoff(root, source, policy, key, now, approver):
     require(control.git(source, 'ls-remote', '--tags', 'origin', tag).split() == [payload['commit'], tag],
             'finalized release tag changed')
     evidence = read(root / 'prod/evidence/evidence.json')
-    images = subprocess.run(['docker', 'image', 'inspect', payload['image']], capture_output=True, text=True, timeout=30)
-    require(images.returncode == 0, 'original immutable image unavailable')
-    adapter.candidate_image(evidence, json.loads(images.stdout))
+    mode = adapter.isolated_transport()
+    if mode:
+        require(payload['image'] == evidence['immutable_image'], 'recovery image changed')
+        adapter.candidate_image(evidence, mode.verified(evidence))
+    else:
+        images = subprocess.run(['docker', 'image', 'inspect', payload['image']], capture_output=True, text=True, timeout=30)
+        require(images.returncode == 0, 'original immutable image unavailable')
+        adapter.candidate_image(evidence, json.loads(images.stdout))
     final = control.verify(read(root / 'finalization.json'), key)
     base = os.environ['NEXUS_BASE_URL'].rstrip('/')
     require(re.fullmatch(r'https?://[A-Za-z0-9.-]+(?::[0-9]+)?', base), 'invalid trusted Nexus endpoint')

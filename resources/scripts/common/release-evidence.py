@@ -626,16 +626,20 @@ def run(command, cwd, env):
     return result.stdout.decode()
 
 
-def scan(evidence, source, root, harbor_url):
-    # No repo-controlled TRIVY_* settings or ignore files may suppress evidence.
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("TRIVY_", "GOVULN", "HARBOR_", "JENKINS_API_"))
-           and k not in {"GOFLAGS", "GOWORK"}}
-    env.update(GOVULNDB="https://vuln.go.dev", GOWORK="off", GOFLAGS="")
-    actual = run(["git", "rev-parse", "HEAD"], source, env).strip()
-    require(actual == evidence["commit"], "scanner checkout mismatch")
-    require(not run(["git", "status", "--porcelain", "--untracked-files=all"], source, env).strip(),
-            "scanner checkout must be clean")
-    verify_dependency_inputs(evidence, source)
+def isolated_transport():
+    selected = os.environ.get('SHIBA_APP_TRANSPORT', 'legacy')
+    require(selected in ('legacy', 'registry-v1'), 'unknown coordinator transport')
+    if selected == 'legacy':
+        require(os.environ.get('NODE_NAME') != 'shiba-app-release-coordinator',
+                'isolated node cannot use Docker transport')
+        return None
+    adapter = module('isolated_release', 'release-isolated.py')
+    adapter.workspace()
+    return adapter
+
+
+def classic_scan(evidence, source, root, env):
+    env.update(GOVULNDB="https://vuln.go.dev")
     if evidence.get('mode') in gate.CANDIDATE_MODES:
         candidate_image(evidence, json.loads(run(['docker', 'image', 'inspect', evidence['immutable_image']], source, env)))
     root.mkdir(parents=True, exist_ok=True)
@@ -646,9 +650,7 @@ def scan(evidence, source, root, harbor_url):
                      "--severity", ",".join(sorted(gate.SEVERITIES)), "--ignorefile", "/dev/null",
                      "--ignore-unfixed=false", "--ignore-status", "", "--ignore-policy", "",
                      evidence["immutable_image"]], root, env)
-    trivy_ref = save_raw(root, "trivy-native.json", raw_trivy.encode())
     version = json.loads(run(["trivy", "--cache-dir", str(cache), "--version", "--format", "json"], root, env))
-    trivy = json.loads(raw_trivy)
     # Use the verified checkout's SDK for the scanner build, source scan and package graphs.
     sdk = json.loads(run(["go", "env", "-json", "GOROOT", "GOVERSION"], source,
                          dict(env, GOTOOLCHAIN="auto")))
@@ -663,12 +665,10 @@ def scan(evidence, source, root, harbor_url):
     with tempfile.TemporaryDirectory(prefix="shiba-release-govulncheck-") as tools:
         run([go, "install", GOVULNCHECK_PACKAGE], Path(tools), dict(go_env, GOBIN=tools))
         raw_go = run([str(Path(tools) / "govulncheck"), "-json", "./..."], source, go_env)
-    save_raw(root, "govulncheck-stream.jsonl", raw_go.encode())
-    go_messages = stream_objects(raw_go)
-    go_ref = save(root, "govulncheck-native.json", {"messages": go_messages})
-    configs = [m["config"] for m in go_messages if "config" in m]
-    require(len(configs) == 1, "govulncheck config missing or duplicated")
-    go_config = configs[0]
+    return raw_trivy, version, raw_go, package_graph(source, go, go_env, go_version, evidence)
+
+
+def package_graph(source, go, go_env, go_version, evidence):
     graphs = []
     for spec in PACKAGE_GRAPHS:
         graph_env = dict(go_env, GOOS="linux", GOARCH="arm64", CGO_ENABLED="0")
@@ -679,9 +679,74 @@ def scan(evidence, source, root, harbor_url):
         packages = sorted(set(line for line in run(command, source, graph_env).splitlines() if line))
         require(packages, "empty package graph")
         graphs.append({**spec, "goos": "linux", "goarch": "arm64", "cgo_enabled": "0", "packages": packages})
-    evidence["package_graph"] = save(root, "package-graphs.json", {
+    return {
         "schema_version": 1, "complete": True, "commit": evidence["commit"],
-        "go_version": go_version, "graphs": graphs})
+        "go_version": go_version, "graphs": graphs}
+
+
+def isolated_scan(adapter, evidence, source, root, env):
+    db = module('isolated_scanner_db', 'scanner-db-manager.py')
+    batch = db.verify_isolated()
+    raw = (adapter.MOUNT / 'refresh.json').read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == batch['batch_sha256'],
+            'scanner supply changed before dependency check')
+    proof = db.document(raw)
+    receipt = evidence.get('dependency_receipt')
+    require(receipt and receipt['sdk_sha256'] == batch['go']['sdk_sha256']
+            and proof.get('dependencies') == {k:receipt['inputs'][k] for k in ('go.mod','go.sum')},
+            'candidate dependency inputs were not provisioned')
+    candidate_image(evidence, adapter.verified(evidence))
+    raw_trivy, version = adapter.scan_image(evidence, root, run, env, batch, gate.SEVERITIES)
+    with adapter.offline_go(batch, source, run, GOVULNCHECK_PACKAGE) as (raw_go, go, safe, go_version):
+        graphs = package_graph(source, go, safe, go_version, evidence)
+        configs = [m['config'] for m in stream_objects(raw_go) if 'config' in m]
+        require(len(configs) == 1 and configs[0]['db'] == safe['GOVULNDB']
+                and configs[0]['scanner_name'] == 'govulncheck'
+                and configs[0]['scanner_version'] == batch['go']['govulncheck_version']
+                and configs[0]['go_version'] == batch['go']['sdk']
+                and configs[0]['scan_mode'] == 'source' and configs[0]['scan_level'] == 'symbol'
+                and configs[0]['db_last_modified'] == batch['go']['db_last_modified'],
+                'govulncheck did not use the admitted supply')
+    require(not run(['git','status','--porcelain','--untracked-files=all'], source, env).strip(),
+            'source changed during scan')
+    return raw_trivy, version, raw_go, graphs, batch
+
+
+def verify_scan_end(batch, harbor_report):
+    current = module('isolated_scanner_db', 'scanner-db-manager.py').verify_isolated()
+    require(current['batch_sha256'] == batch['batch_sha256']
+            and current['go'] == batch['go'] and current['coordinator'] == batch['coordinator']
+            and current['harbor'] == batch['harbor']
+            and harbor_report['scanner']['version'] == 'v' + batch['harbor']['scanner_version'],
+            'scanner batch or Harbor adapter changed during scan')
+
+
+def scan(evidence, source, root, harbor_url):
+    # No repo-controlled TRIVY_* settings or ignore files may suppress evidence.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("TRIVY_", "GOVULN", "HARBOR_", "JENKINS_API_"))
+           and k not in {"GOFLAGS", "GOWORK"}}
+    env.update(GOWORK="off", GOFLAGS="")
+    actual = run(["git", "rev-parse", "HEAD"], source, env).strip()
+    require(actual == evidence["commit"], "scanner checkout mismatch")
+    require(not run(["git", "status", "--porcelain", "--untracked-files=all"], source, env).strip(),
+            "scanner checkout must be clean")
+    verify_dependency_inputs(evidence, source)
+    root.mkdir(parents=True, exist_ok=True)
+    adapter = isolated_transport()
+    if adapter:
+        require(harbor_url == adapter.HARBOR, 'unexpected isolated Harbor endpoint')
+        raw_trivy, version, raw_go, graph, batch = isolated_scan(adapter, evidence, source, root, env)
+    else:
+        raw_trivy, version, raw_go, graph = classic_scan(evidence, source, root, env)
+    trivy_ref = save_raw(root, "trivy-native.json", raw_trivy.encode())
+    trivy = json.loads(raw_trivy)
+    save_raw(root, "govulncheck-stream.jsonl", raw_go.encode())
+    go_messages = stream_objects(raw_go)
+    go_ref = save(root, "govulncheck-native.json", {"messages": go_messages})
+    configs = [m["config"] for m in go_messages if "config" in m]
+    require(len(configs) == 1, "govulncheck config missing or duplicated")
+    go_config = configs[0]
+    evidence["package_graph"] = save(root, "package-graphs.json", graph)
     harbor = module("release_harbor", "harbor-vulnerability-report.py")
     api = harbor.HarborAPI(harbor_url, os.environ["HARBOR_USER"], os.environ["HARBOR_PASS"])
     item = harbor.scan_image(api, evidence["immutable_image"], timeout_seconds=600, poll_seconds=3)
@@ -689,6 +754,8 @@ def scan(evidence, source, root, harbor_url):
     native_harbor = {"artifact": {"digest": item.digest}, "report": item.report}
     harbor_ref = save(root, "harbor-native.json", native_harbor)
     harbor_report = item.report.get(harbor.VULNERABILITY_MIME, item.report)
+    if adapter:
+        verify_scan_end(batch, harbor_report)
     # Harbor API exposes report generation time, not the vulnerability DB hash.
     # Record this limitation explicitly instead of inventing a DB revision.
     provenance = {
