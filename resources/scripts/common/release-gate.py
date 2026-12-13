@@ -35,6 +35,9 @@ COMPOSE_STAGES = ['Checkout', 'Load Scripts', 'Detect', 'Early Capacity Admissio
                   'Package / Publish / Tag', 'Docker Build', 'Harbor Push',
                   'Runtime Image Verification', 'Declarative: Post Actions']
 COMPOSE_CHECKS = {'Test', 'Fast Contract Test'}
+APP_OFFLINE_STAGES = ['App source admission', 'Secret Scan', 'Nexus dependencies',
+                      'Offline App compilation', 'Test', 'Fast Contract Test', 'Package / Publish / Tag',
+                      'Independent BuildKit', 'Harbor Push', 'Runtime Image Verification']
 NOT_APPLICABLE_RULE = {
     "id": "GO-2026-5932",
     "affected_package_prefix": "golang.org/x/crypto/openpgp",
@@ -302,6 +305,63 @@ def verified_findings(evidence, policy, root, now):
     return findings, not_applicable
 
 
+def app_handoff(evidence):
+    """Authenticated, isolated workflow only. The worker has no release authority."""
+    proof = evidence['app_handoff']
+    source, compiled = proof['source'], proof['compiled']
+    vm, pushed = proof['handoff'], proof['submission']
+    identity = {k: source[k] for k in ('job', 'build', 'commit', 'tree', 'library', 'version', 'run')}
+    require(evidence['mode'] == 'controlled-compose-v2' and evidence['branch'] == 'prod'
+            and evidence['job'] == PRODUCT + '/prod' and evidence['result'] == 'SUCCESS'
+            and [s['name'] for s in evidence['stages']] == APP_OFFLINE_STAGES
+            and all(s['result'] == 'SUCCESS' for s in evidence['stages']), 'wrong offline workflow')
+    require(source['schema'] == 'app-compiler-dispatch/v1' and type(source['queue']) is int
+            and source['queue'] > 0 and source['queue'] == pushed['queue']
+            and SHA.fullmatch(identity['library']) and SHA.fullmatch(identity['tree'])
+            and re.fullmatch('[a-f0-9]{32}', identity['run']) and type(identity['build']) is int
+            and all(identity[k] == evidence[k] for k in ('job','build','commit','version'))
+            and identity == compiled['identity'] == pushed['identity'], 'wrong offline source')
+    candidate = {k: evidence[k] for k in ('mode','product','commit','job','build','branch','version',
+                                         'stage_checks','artifact','artifact_name')}
+    candidate['schema_version'] = 1
+    def digest(data):
+        return hashlib.sha256(data).hexdigest()
+    def key(value):
+        return type(value) is str and re.fullmatch('[a-f0-9]{64}', value)
+    require(compiled['schema'] == 'shiba-offline-compilation/v1' and compiled['release_authority'] is False
+            and compiled['candidate_sha256'] == digest(canonical(candidate)) == pushed['candidate_sha256']
+            and compiled['artifact_sha256'] == evidence['artifact']['sha256']
+            and all(key(compiled[k]) for k in ('source_pack_sha256','dependency_sha256',
+                    'export_sha256','package_sha256','artifact_sha256'))
+            and compiled['source_pack_sha256'] == source['source_pack_sha256']
+            and compiled['dependency_sha256'] == source['dependency_sha256'] == proof['dependency_sha256']
+            and key(source['secret_scan_sha256']) and source['secret_scan_sha256'] == proof['secret_sha256']
+            and pushed['compilation_sha256'] == digest(canonical(compiled) + b'\n'),
+            'changed offline compilation')
+    require(pushed['status'] == 'CANDIDATE_READ_BACK' and key(pushed['approval_sha256'])
+            and pushed['release_authority'] is False and pushed['release_gate_evaluated'] is False
+            and pushed['image_ref'] == evidence['image_ref'] and pushed['image_digest'] == evidence['image_digest']
+            and pushed['handoff_sha256'] == digest(canonical(vm) + b'\n'), 'wrong Harbor handoff')
+    require(vm['schema'] == 'shiba-isolated-handoff/v1' and vm['scope'] == 'LOCAL' and vm['status'] == 'PASS'
+            and vm['release_authority'] is False and vm['published'] is False and vm['scratch_cleaned'] is True
+            and vm['guest_uplinks'] == vm['guest_host_sockets'] == 0
+            and all(vm[k] == v for k,v in identity.items() if k != 'version'), 'unverified builder')
+    image, load = vm['candidate'], vm['isolated_load']
+    require(image['manifest'] == evidence['image_digest'] and image['artifact_sha256'] == compiled['artifact_sha256']
+            and image['revision'] == identity['commit'] and image['platform'] == 'linux/arm64'
+            and DIGEST.fullmatch(image['config']) and key(image['archive_sha256']) and image['diff_ids']
+            and all(DIGEST.fullmatch(d) for d in image['diff_ids']), 'runtime image differs')
+    expected = {k: image[k] for k in ('archive_sha256','artifact_sha256','config','manifest','platform','diff_ids')}
+    labels = {'app.name':PRODUCT, 'app.version':identity['version'], 'app.branch':'prod',
+              'app.build':str(identity['build']), 'app.tag':'', 'app.artifact.sha256':compiled['artifact_sha256'],
+              'org.opencontainers.image.revision':identity['commit'], 'app.ops.paired-backup-verify':'1',
+              'app.ops.service-control-owner':'1', 'maintainer':'shiba-dev'}
+    expected.update(scope='LOCAL', binary_verified=True, bootstrap_empty=True, cleanup='PASS', health='PASS',
+                    shutdown='PASS', status='PASS', exit_code=0, host_mounts=0, oom_killed=False, network='none',
+                    user='65532:65532', engine_id=image['manifest'], commit=identity['commit'], labels=labels)
+    require(canonical(load) == canonical(expected), 'missing isolated runtime verification')
+
+
 def evaluate(evidence, policy, root, now, approval=None, approval_key=None):
     """Fail closed; callers must also authenticate the evidence and policy source."""
     require(evidence.get("schema_version") == 1 and policy.get("schema_version") == 1,
@@ -338,6 +398,13 @@ def evaluate(evidence, policy, root, now, approval=None, approval_key=None):
         require(gate == 'deployment' and policy.get('compose_candidate_v2') is True,
                 'Compose candidate requires explicit trusted deployment policy')
         required = COMPOSE_STAGES
+    if (gate == 'deployment' and policy.get('isolated_app_candidate_v1') is True) or 'app_handoff' in evidence or any(stage['name'] in APP_OFFLINE_STAGES and
+            stage['name'] not in COMPOSE_STAGES + ['Nexus dependencies'] for stage in evidence['stages']):
+        require(policy.get('isolated_app_candidate_v1') is True and 'app_handoff' in evidence
+                and gate == 'deployment' and candidate,
+                'isolated candidate requires explicit coordinator and complete proof')
+        app_handoff(evidence)
+        required = APP_OFFLINE_STAGES
     require(isinstance(required, list) and required and len(set(required)) == len(required),
             "invalid required stage policy")
     stages = evidence["stages"]

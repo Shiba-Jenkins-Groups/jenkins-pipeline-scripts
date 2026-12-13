@@ -257,7 +257,39 @@ def bind_source_handoff(identity, source, version, env):
             and versions == [receipt['semgrep']['scanner_version'].encode()], 'isolated Semgrep tool or rules differ')
 
 
-def completed_build(build, workflow, image_text, branch, number, release_text=None, candidate=None, lean=False):
+APP_SOURCE = '.pipeline/prod-source.json'
+APP_RECORDS = {'source':APP_SOURCE, 'compiled':'.pipeline/compilation.json',
+               'handoff':'reply/handoff.json', 'submission':'reply/submission.json'}
+
+
+def app_candidate_lane(build, workflow):
+    return (any(s['name'] in {'App source admission', 'Offline App compilation', 'Independent BuildKit'}
+                for s in workflow.get('stages', []))
+            or any(a.get('relativePath') in APP_RECORDS.values() for a in build.get('artifacts', [])))
+
+
+def app_checkout(build, workflow, branch, candidate, proof):
+    require(branch == 'prod' and candidate and candidate.get('mode') == 'controlled-compose-v2'
+            and proof and build['result'] == workflow['status'] == 'SUCCESS'
+            and [s['name'] for s in workflow['stages']] == gate.APP_OFFLINE_STAGES
+            and all(s['status'] == 'SUCCESS' for s in workflow['stages']), 'unexpected isolated App stages')
+    # Source is transferred as an exact pack, never via a second Jenkins Git
+    # checkout. The SCMRevisionAction is validated by the trusted Library.
+    source = proof['source']
+    require(type(build.get('queueId')) is int and source['queue'] == build['queueId']
+            and urllib.parse.urlsplit(build.get('url', '')).path ==
+                f"/job/{gate.PRODUCT}/job/prod/{build['number']}/", 'different prod build')
+    revisions = [a for a in build['actions'] if a.get('lastBuiltRevision')]
+    require(len(revisions) == 1 and revisions[0].get('remoteUrls') == [LIBRARY_REMOTE]
+            and revisions[0]['lastBuiltRevision']['SHA1'] == source['library']
+            and not any(a.get('_class','').endswith('ReplayCause') or
+                any(c.get('_class','').endswith('ReplayCause') for c in a.get('causes', []))
+                for a in build['actions']), 'isolated App Library, checkout or event mismatch')
+    return source['commit']
+
+
+def completed_build(build, workflow, image_text, branch, number, release_text=None, candidate=None, lean=False,
+                    app_proof=None):
     require(branch in {"develop", "prod"}, "unsupported branch")
     require(not lean or branch == "develop" and candidate is None, "lean evidence is develop-only")
     require(type(number) is int and number > 0 and build.get("number") == number, "wrong build")
@@ -266,12 +298,17 @@ def completed_build(build, workflow, image_text, branch, number, release_text=No
     require(workflow.get("status") in results and str(workflow.get("id")) == str(number),
             "workflow incomplete or wrong build")
     isolated = source_checkout(build, workflow, lean)
+    offline = app_candidate_lane(build, workflow)
+    require(offline == (app_proof is not None), 'missing or mixed isolated App evidence')
     shas = {revision["SHA1"] for action in build.get("actions", [])
             if (revision := action.get("lastBuiltRevision"))
             for item in revision.get("branch", []) if item.get("name") in {branch, "origin/" + branch}}
     if isolated:
         require(not shas, 'mixed legacy and isolated product checkouts')
         shas.add(isolated['commit'])
+    if offline:
+        require(not lean and not isolated and not shas, 'mixed App checkout')
+        shas.add(app_checkout(build, workflow, branch, candidate, app_proof))
     require(len(shas) == 1, "ambiguous product checkout revision")
     commit = shas.pop()
     require(gate.SHA.fullmatch(commit), "invalid product checkout SHA")
@@ -329,6 +366,8 @@ def completed_build(build, workflow, image_text, branch, number, release_text=No
                 'non-success stage: ' + stage['name'])
         stages.append({"name": stage["name"], "result": stage["status"]})
     expected = LEAN_STAGES if lean else (gate.COMPOSE_STAGES if compose else STAGES) + ([FINALIZE] if branch == "prod" and candidate is None else [])
+    if offline:
+        expected = gate.APP_OFFLINE_STAGES
     require(candidate is None or FINALIZE not in {s['name'] for s in stages}, 'candidate finalized before release approval')
     require(set(expected).issubset({s["name"] for s in stages}), "required CI stage missing")
     require(len(stages) == len({s["name"] for s in stages}), "duplicate CI stage")
@@ -373,6 +412,9 @@ def completed_build(build, workflow, image_text, branch, number, release_text=No
         for key in ['product', 'commit', 'job', 'build', 'branch', 'version']:
             require(candidate[key] == result[key], 'candidate identity mismatch')
         result.update(mode=candidate['mode'], stage_checks=candidate['stage_checks'], artifact=candidate['artifact'], artifact_name=candidate['artifact_name'])
+    if offline:
+        result['app_handoff'] = app_proof
+        gate.app_handoff(result)
     return result
 
 
@@ -402,9 +444,26 @@ def inspect(base, branch, number, candidate_root=None, lean=False):
     image = None if lean else jenkins_get(base, prefix + "artifact/image-ref.txt").decode()
     release = jenkins_get(base, prefix + "artifact/.pipeline/release-manifest.env").decode() if branch == "prod" and candidate_root is None else None
     candidate = json.loads(jenkins_get(base, prefix + 'artifact/.pipeline/candidate.json')) if candidate_root is not None else None
-    result = completed_build(build, workflow, image, branch, number, release, candidate, lean)
+    app_proof = None
+    if app_candidate_lane(build, workflow):
+        require(branch == 'prod' and candidate is not None and not lean and isolated_transport() is not None,
+                'isolated App coordinator required')
+        def report(name):
+            raw = jenkins_get(base, prefix + 'artifact/' + name, max_bytes=65536)
+            require(0 < len(raw) <= 65536, 'wrong isolated App report size')
+            return raw
+        def unique(entries):
+            require(len(entries) == len(dict(entries)), 'duplicate isolated App report key')
+            return dict(entries)
+        secret = report('gitleaks-report.json')
+        require(json.loads(secret) == [], 'incomplete isolated history scan')
+        receipt = report(RECEIPT_PATH)
+        app_proof = {k: json.loads(report(name), object_pairs_hook=unique) for k,name in APP_RECORDS.items()}
+        app_proof.update(secret_sha256=hashlib.sha256(secret).hexdigest(),
+                         dependency_sha256=hashlib.sha256(receipt).hexdigest())
+    result = completed_build(build, workflow, image, branch, number, release, candidate, lean, app_proof)
     if any(s['name'] == DEPENDENCIES for s in result['stages']):
-        raw = jenkins_get(base, prefix + 'artifact/' + RECEIPT_PATH, max_bytes=16384)
+        raw = receipt if app_proof else jenkins_get(base, prefix + 'artifact/' + RECEIPT_PATH, max_bytes=16384)
         result['dependency_receipt'] = dependency_receipt(raw, result)
         if 'source_checkout' in result:
             result['source_handoff'] = source_handoff(base, prefix, build, result, raw)
@@ -733,6 +792,17 @@ def scan(evidence, source, root, harbor_url):
     verify_dependency_inputs(evidence, source)
     root.mkdir(parents=True, exist_ok=True)
     adapter = isolated_transport()
+    if 'app_handoff' in evidence or any(s['name'] == 'Independent BuildKit' for s in evidence['stages']):
+        require(adapter is not None and 'app_handoff' in evidence, 'no Docker fallback for isolated App')
+        gate.app_handoff(evidence)
+        dispatched = evidence['app_handoff']['source']
+        script = (source / 'Jenkinsfile').read_bytes()
+        require(re.findall(rb"(?m)^@Library\('jenkins-pipeline@([a-f0-9]{40})'\) _$", script) ==
+                    [dispatched['library'].encode()]
+                and re.findall(rb'(?m)^\s*isolatedAppCandidate\s*:\s*(true|false)\s*,?\s*$', script) == [b'true']
+                and run(['git','rev-parse','HEAD^{tree}'], source, env).strip() == dispatched['tree']
+                and (source / 'VERSION').read_text().strip() == dispatched['version'],
+                'App offline checkout, version or Library differs')
     if adapter:
         require(harbor_url == adapter.HARBOR, 'unexpected isolated Harbor endpoint')
         raw_trivy, version, raw_go, graph, batch = isolated_scan(adapter, evidence, source, root, env)

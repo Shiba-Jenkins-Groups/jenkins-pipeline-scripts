@@ -181,6 +181,7 @@ def call(Map config = [:]) {
                     schema_version: 1, product: product, library_revision: config.libraryRevision,
                     jobs: [promotion: "${product}/develop", deployment: "${product}/prod"],
                     candidate_mode: true, compose_candidate_v2: true, develop_mode: 'lean-success-v1',
+                    isolated_app_candidate_v1: isolated,
                     waivable_stages: ['Test', 'Fast Contract Test', 'Dependency Scan', 'Image Scan'],
                     required_stages: [promotion: developStages, deployment: commonStages],
                     required_scanners: ['trivy', 'govulncheck', 'harbor'],

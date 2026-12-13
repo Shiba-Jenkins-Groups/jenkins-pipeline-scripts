@@ -1,4 +1,16 @@
 def call(Map config = [:]) {
+    // The isolated candidate must never fall through to the shared engine.
+    if (config.containsKey('isolatedAppCandidate') && config.isolatedAppCandidate != false) {
+        if (config.isolatedAppCandidate != true || env.JOB_NAME != 'shiba-go-ditch-api-project/prod' ||
+                env.BRANCH_NAME != 'prod' || env.CHANGE_ID || env.CHANGE_BRANCH || env.CHANGE_TARGET ||
+                env.TAG_NAME || config.controlledReleaseCandidate != true || config.nexusDependencies != true ||
+                config.runtimeVerification != 'container' || config.scanAuthority != 'coordinator' ||
+                config.releaseFinalizeAfterVerification != true || (config.profile ?: 'full') != 'full' ||
+                config.ciStages || config.cdStages || config.additionalImages) {
+            error('Invalid isolated App candidate route')
+        }
+        return isolatedAppCandidate()
+    }
     def sourceBranch = (env.CHANGE_BRANCH ?: env.BRANCH_NAME ?: env.GIT_BRANCH ?: '').replaceFirst('^origin/', '')
     def leanDevelop = config.developLeanFlow == true && !env.CHANGE_ID?.trim() &&
         sourceBranch == 'develop' && env.JOB_NAME == 'shiba-go-ditch-api-project/develop'
