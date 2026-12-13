@@ -153,7 +153,7 @@ def pull_token(repo, username, password, deadline):
         data = document(raw.getvalue())
     token = data.get('token', data.get('access_token'))
     require(type(token) is str and re.fullmatch('[A-Za-z0-9._~+/-]{1,16384}={0,2}', token)
-            and data.get('access_token', token) == token and data.get('scope', scope) == scope,
+            and data.get('access_token', token) in ('', token) and data.get('scope', scope) == scope,
             'unexpected Harbor pull token')
     return 'Bearer ' + token
 

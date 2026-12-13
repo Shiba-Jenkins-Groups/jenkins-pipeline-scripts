@@ -157,6 +157,10 @@ class Registry(unittest.TestCase):
             response.headers['Transfer-Encoding'] = 'chunked'
         self.expect_success()
 
+    def test_harbor_token_with_empty_secondary_field(self):
+        self.token = Response(encode(dict(token='fake.jwt.value', access_token='')), 'application/json')
+        self.expect_success()
+
     def test_distribution_v2(self):
         self.fixture(docker=True)
         self.token = Response(encode(dict(access_token='fake.jwt.value', scope=SCOPE)), 'application/json')
