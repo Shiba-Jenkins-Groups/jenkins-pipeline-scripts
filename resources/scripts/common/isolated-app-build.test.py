@@ -78,6 +78,14 @@ class Dispatch(unittest.TestCase):
                 report = work / 'reports/junit/go-tests.xml'
                 report.parent.mkdir(parents=True)
                 report.write_bytes(b'fixture')
+                coverage = work / 'reports/coverage/index.html'
+                coverage.parent.mkdir()
+                coverage.write_bytes(b'<html></html>')
+                unexpected = coverage.with_name('other.html')
+                unexpected.write_bytes(b'not a generated report')
+                self.assertIn(b'reports/coverage/other.html', x.git(work, 'status', '--porcelain', '-uall'))
+                unexpected.unlink()
+                self.assertEqual(x.git(work, 'status', '--porcelain'), b'')
                 steps.append('test')
             elif args[-1] == worker.CONTRACT:
                 self.assertEqual(args[4], 'Fast Contract Test')

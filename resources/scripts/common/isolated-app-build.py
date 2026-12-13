@@ -106,11 +106,11 @@ def compile_once(x, work, row, pack_pin, dependency_pin, home):
     roots = x.git(work, 'ls-tree', '--name-only', commit).decode().splitlines()
     require(not set(roots).intersection({'.pipeline', '.ci-tools', '.nexus-deps', '.gobuild', 'reports', 'dist'})
             and x.git(work, 'rev-parse', commit + '^{tree}').decode().strip() == row['tree'], 'wrong source tree')
-    # The Owner is compiled after JUnit. Hide only the generated, untracked test
-    # report from Go's VCS dirtiness detector. Never omit tracked source changes.
+    # Owner builds after the two generated test reports. Never ignore their
+    # parent directories or omit a change to any tracked source file.
     (work / '.git/info').mkdir(exist_ok=True)
     with (work / '.git/info/exclude').open('x') as stream:
-        stream.write('/reports/junit/go-tests.xml\n')
+        stream.write('/reports/junit/go-tests.xml\n/reports/coverage/index.html\n')
     run('/usr/bin/git', 'checkout', '-q', '--detach', commit)
     run('/usr/bin/git', 'fsck', '--strict', '--no-dangling')
     require(not x.git(work, 'status', '--porcelain') and not x.git(work, 'remote')
