@@ -1,6 +1,9 @@
 // No Jenkins client. Check the library and the independently installed owner together.
 def loader = new GroovyClassLoader(getClass().classLoader)
 def router = loader.parseClass(new File('src/shiba/source/ProductDispatch.groovy'))
+loader.parseClass(new File('src/shiba/source/ProductInbox.groovy'))
+def inbox = loader.loadClass('shiba.source.ProductInbox')
+loader.parseClass(new File('vars/restrictedProductPipeline.groovy'))
 def guard = loader.parseClass(new File(args[0]))
 def fails = { Closure call ->
     try { call(); false } catch (IllegalArgumentException e) { true }
@@ -21,7 +24,23 @@ guard.WORK.each { job, prefix ->
     }
     def build=one('compile-offline',14L,'1')
     def image=one('image-relay',15L,'2')+[manifest:'sha256:'+'4'*64, compiler_evidence:build.evidence]
-    assert router.pair(id,build,image).release_authority==false
+    def checked=router.pair(id,build,image)
+    assert checked.release_authority==false
+    def pending=[binding:'7'*64,run:build.run,checked:checked]
+    def gates=['secret_scan','build','tests','dependency_scan','artifact','image_scan','harbor_push',
+               'harbor_report','smoke','nexus','tag']
+    if (job.startsWith('claude-project/')) gates.add('owasp')
+    if (job=='claude-project/main') gates.add('coverage')
+    if (job=='claude-project/develop') gates+=['k3s_verify','k3s_cleanup']
+    if (job.startsWith('shiba-')) gates+=['govulncheck','fast_contract','runtime_verification','finalization']
+    def done=[request:pending,status:'SUCCESS',receipts:gates.collectEntries{[(it):'e'*64]}]
+    assert inbox.validateCompletion(pending,done).manifest==image.manifest
+    for (key in gates) {
+        def bad=done+[receipts:done.receipts.findAll{k,v->k!=key}]
+        try { inbox.validateCompletion(pending,bad); assert false } catch (IllegalStateException ignored) {}
+    }
+    try { inbox.validateCompletion(pending,done+[request:[:]]); assert false } catch (IllegalStateException ignored) {}
+
     for (wrong in [[shared_engine:true],[writer_credentials:true],[withdrawn:false],[job:'other/main'],
                    [worker:build.worker],[tree:'9'*40],[compiler_evidence:'2'*64],[manifest:'sha256:'+'0'*64],
                    [artifact:'8'*64],[run:'e'*32],[queue:7],[task:14L],[node:build.node],
