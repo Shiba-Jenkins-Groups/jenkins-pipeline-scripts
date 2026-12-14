@@ -25,6 +25,8 @@ guard.WORK.each { job, prefix ->
     def build=one('compile-offline',14L,'1')
     def image=one('image-relay',15L,'2')+[manifest:'sha256:'+'4'*64, compiler_evidence:build.evidence]
     def checked=router.pair(id,build,image)
+    assert inbox.deliveryName(id)==prefix+'-delivery'
+    assert names.add(inbox.deliveryName(id))
     assert checked.release_authority==false
     def pending=[binding:'7'*64,run:build.run,checked:checked]
     def gates=['secret_scan','build','tests','dependency_scan','artifact','image_scan','harbor_push',
@@ -56,5 +58,5 @@ guard.WORK.each { job, prefix ->
     assert fails { router.request(id,'compile-offline',13L) }
     assert fails { router.pair(id,image,build) }
 }
-assert names.size()==8
-println '4 routes, 8 workers and cross-scope rejection PASS'
+assert names.size()==12
+println '4 routes, 8 isolated workers, 4 delivery roles and cross-scope rejection PASS'

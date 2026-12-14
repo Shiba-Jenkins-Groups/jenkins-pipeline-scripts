@@ -110,6 +110,20 @@ final class ProductInbox {
         post(compile.run+'-pair.json',request)
         request
     }
+    @NonCPS static String deliveryName(Map id) {
+        ProductDispatch.worker(id,'image-relay').replaceFirst(/-image-relay$/, '-delivery')
+    }
+    @NonCPS static void delivering(WorkflowRun run, Map pair, String node) {
+        Map id=ProductDispatch.identify(run)
+        Map row=read('active.json')
+        Map cfg=read('binding.json')
+        need(node==deliveryName(id) && pair.checked.identity==id && pair.checked.release_authority==false &&
+             cfg.enabled==true && cfg.library==id.library && cfg.scripts[id.job]==id.script &&
+             pair.binding==cfg.binding && row.binding==cfg.binding && row.run==pair.run &&
+             row.purpose=='delivery' && row.subMap(id.keySet()-['branch'])==id.findAll{k,v->k!='branch'} &&
+             row.task instanceof Number && row.task>id.queue &&
+             read(pair.run+'-pair.json')==pair && !read(pair.run+'-complete.json',true))
+    }
     @NonCPS static Map completion(Map pair) {
         def outcome=read(pair.run+'-complete.json',true)
         if (outcome==null) return null
