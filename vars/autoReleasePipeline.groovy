@@ -147,87 +147,7 @@ def call(Map config = [:]) {
                     }
                 }
             }
-            stage('Load Trusted Release Controls') {
-                ['release-gate.py', 'release-evidence.py', 'xml_limits.py', 'release-promotion.py', 'release-preflight.py',
-                 'release-finalization.py', 'release-finalize.sh', 'error-handler.sh', 'nexus-upload.sh', 'git-tag.sh',
-                 'harbor-vulnerability-report.py', 'release-askpass.sh', 'release-recovery.py', 'release-rebuild.py',
-                 'scanner-db-manager.py', 'release-isolated.py', 'release-registry.py',
-                 'release-deploy.py', 'release-app-binding.py', 'release-binding-repair.py'].each { name ->
-                    writeFile file: "control/${name}", text: libraryResource("scripts/common/${name}")
-                }
-                if (isolated && !(bindingRepair || committed105)) {
-                    withCredentials([usernamePassword(credentialsId: 'shiba-app-release-harbor-pull',
-                          usernameVariable: 'REGISTRY_USER', passwordVariable: 'REGISTRY_PASSWORD')]) {
-                        sh 'set +x; test -n "$REGISTRY_USER" && test -n "$REGISTRY_PASSWORD"'
-                    }
-                }
-                if (prepareOnly || resumePrepared) {
-                    writeFile file: 'control/release-prepared.py', text: libraryResource('scripts/common/release-prepared.py')
-                }
-                if (committed105) {
-                    ['release-app-binding-committed.py', 'release-app-binding-committed-native.py',
-                     'release-app-binding-committed-job.py', 'release-app-binding-finalize.py',
-                     'release-app-binding-incident.py'].each { name ->
-                        writeFile file: "control/${name}", text: libraryResource("scripts/common/${name}")
-                    }
-                }
-                def commonStages = ['Checkout', 'Load Scripts', 'Detect', 'Early Capacity Admission', 'Secret Scan', 'Build', 'Test',
-                    'Fast Contract Test', 'Dependency Scan', 'Package / Publish / Tag', 'Docker Build',
-                    'Image Scan', 'Harbor Push', 'Harbor Vulnerability Report', 'Smoke Test',
-                    'Deployment Verification — k3s', 'Declarative: Post Actions']
-                def developStages = ['Checkout', 'Load Scripts', 'Detect', 'Secret Scan', 'Build', 'Test',
-                    'Package / Publish / Tag', 'Declarative: Post Actions']
-                writeFile file: 'control/policy.json', text: JsonOutput.toJson([
-                    schema_version: 1, product: product, library_revision: config.libraryRevision,
-                    jobs: [promotion: "${product}/develop", deployment: "${product}/prod"],
-                    candidate_mode: true, compose_candidate_v2: true, develop_mode: 'lean-success-v1',
-                    isolated_app_candidate_v1: isolated,
-                    waivable_stages: ['Test', 'Fast Contract Test', 'Dependency Scan', 'Image Scan'],
-                    required_stages: [promotion: developStages, deployment: commonStages],
-                    required_scanners: ['trivy', 'govulncheck', 'harbor'],
-                    max_evidence_age_seconds: 3600, max_build_age_seconds: 7200,
-                    not_applicable_advisories: [[id: 'GO-2026-5932',
-                        affected_package_prefix: 'golang.org/x/crypto/openpgp',
-                        required_package_graphs: ['linux-arm64-nodynamic-tests',
-                            'linux-arm64-devseed-nodynamic-tests', 'linux-arm64-nodynamic-server'],
-                        require_no_govuln_affected_package_finding: true]],
-                    max_exception_seconds: 900, approvers: committed105 ? [config.binding105Approver] : config.approvers,
-                    revoked_approval_ids: config.revokedApprovalIds ?: []
-                ])
-                // Resolve every later credential before scanning or claiming a release.
-                // Existence alone is insufficient for Secret File credentials: a
-                // malformed XML import can bind successfully to an empty key file.
-                if (bindingRepair || committed105) {
-                    withCredentials([usernamePassword(credentialsId: config.jenkinsReadCredentials,
-                            usernameVariable: 'JENKINS_API_USER', passwordVariable: 'JENKINS_API_TOKEN')]) {
-                        withEnv(["RELEASE_JENKINS_URL=${config.jenkinsApiUrl}", "RELEASE_DEPLOY_LABEL=${config.deploymentNodeLabel}", "RELEASE_LIBRARY_REVISION=${config.libraryRevision}"]) {
-                            sh 'python3 control/release-evidence.py check-routing --jenkins-url "$RELEASE_JENKINS_URL" --deployment-label "$RELEASE_DEPLOY_LABEL" --library-revision "$RELEASE_LIBRARY_REVISION"'
-                        }
-                    }
-                } else {
-                    withCredentials([
-                        usernamePassword(credentialsId: config.jenkinsReadCredentials,
-                            usernameVariable: 'JENKINS_API_USER', passwordVariable: 'JENKINS_API_TOKEN'),
-                        usernamePassword(credentialsId: config.harborCredentials,
-                            usernameVariable: 'PREFLIGHT_HARBOR_USER', passwordVariable: 'PREFLIGHT_HARBOR_PASSWORD'),
-                        usernamePassword(credentialsId: config.scmCredentials,
-                            usernameVariable: 'PREFLIGHT_SCM_USER', passwordVariable: 'PREFLIGHT_SCM_PASSWORD'),
-                        usernamePassword(credentialsId: config.mergeCredentials,
-                            usernameVariable: 'PREFLIGHT_MERGE_USER', passwordVariable: 'PREFLIGHT_MERGE_PASSWORD'),
-                        usernamePassword(credentialsId: config.finalizationWriterCredentials,
-                            usernameVariable: 'PREFLIGHT_WRITER_USER', passwordVariable: 'PREFLIGHT_WRITER_PASSWORD'),
-                        usernamePassword(credentialsId: config.nexusCredentials,
-                            usernameVariable: 'PREFLIGHT_NEXUS_USER', passwordVariable: 'PREFLIGHT_NEXUS_PASSWORD'),
-                        file(credentialsId: config.approvalKeyCredentials, variable: 'APPROVAL_KEY_FILE'),
-                        file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
-                        withEnv(["RELEASE_JENKINS_URL=${config.jenkinsApiUrl}", "RELEASE_DEPLOY_LABEL=${config.deploymentNodeLabel}", "RELEASE_LIBRARY_REVISION=${config.libraryRevision}"]) {
-                            sh 'python3 control/release-preflight.py'
-                            def routingCheck = 'python3 control/release-evidence.py check-routing --jenkins-url "$RELEASE_JENKINS_URL" --deployment-label "$RELEASE_DEPLOY_LABEL" --library-revision "$RELEASE_LIBRARY_REVISION"'
-                            sh (prepareOnly ? routingCheck + ' --configuration-only' : routingCheck)
-                        }
-                    }
-                }
-            }
+            loadTrustedControls(config, product, isolated, bindingRepair, committed105, prepareOnly, resumePrepared)
 
             if (committed105) {
                 writeFile file: 'binding-105-review.json', text: observe105 ? JsonOutput.toJson([intent: 'observe']) : review105
@@ -346,126 +266,7 @@ python3 control/release-recovery.py handoff --root recovery --source recovery-so
                 return
             }
 
-            def verifyPhase = { String branch, Integer number, String expectedCommit ->
-                def phase = "${root}/${branch}"
-                withEnv(["RELEASE_PHASE=${phase}", "RELEASE_CONTROL=${control}",
-                         "RELEASE_BRANCH=${branch}", "RELEASE_BUILD=${number}",
-                         "RELEASE_JENKINS_URL=${config.jenkinsApiUrl}", "RELEASE_HARBOR_URL=${config.harborApiUrl}"]) {
-                    stage("${branch}: Complete Build Evidence") {
-                        sh 'mkdir -p "$RELEASE_PHASE"'
-                        withCredentials([usernamePassword(credentialsId: config.jenkinsReadCredentials,
-                            usernameVariable: 'JENKINS_API_USER', passwordVariable: 'JENKINS_API_TOKEN')]) {
-                            if (branch == 'develop') {
-                                sh '''python3 "$RELEASE_CONTROL/release-evidence.py" inspect \
-                                    --jenkins-url "$RELEASE_JENKINS_URL" --branch develop \
-                                    --build "$RELEASE_BUILD" --lean-develop --output "$RELEASE_PHASE/identity.json"'''
-                            } else {
-                                sh '''python3 "$RELEASE_CONTROL/release-evidence.py" inspect \
-                                    --jenkins-url "$RELEASE_JENKINS_URL" --branch prod \
-                                    --build "$RELEASE_BUILD" --candidate-root "$RELEASE_PHASE/evidence" --output "$RELEASE_PHASE/identity.json"'''
-                            }
-                        }
-                        def identity = parseReleaseJson(readFile("${phase}/identity.json"))
-                        if (expectedCommit && identity.commit != expectedCommit) { error('Checkout differs from expected release commit') }
-                        dir("${phase}/source") {
-                            checkout([$class: 'GitSCM', branches: [[name: identity.commit]],
-                                userRemoteConfigs: [[url: 'https://github.com/ShibaDev2026/shiba-go-ditch-api-project.git',
-                                    credentialsId: config.scmCredentials]]])
-                        }
-                        if (branch == 'develop') {
-                            sh '''python3 "$RELEASE_CONTROL/release-evidence.py" bind-source \
-                                --identity "$RELEASE_PHASE/identity.json" --source "$RELEASE_PHASE/source" \
-                                --output "$RELEASE_PHASE/evidence"'''
-                        }
-                    }
-                    if (branch == 'prod') {
-                        stage("${branch}: All Severity Scans") {
-                            fetchCandidate('prod/identity.json')
-                            try {
-                              withCredentials([usernamePassword(credentialsId: config.harborCredentials,
-                                usernameVariable: 'HARBOR_USER', passwordVariable: 'HARBOR_PASS')]) {
-                                sh '''python3 -IB "$RELEASE_CONTROL/release-evidence.py" scan \
-                                    --identity "$RELEASE_PHASE/identity.json" --source "$RELEASE_PHASE/source" \
-                                    --output "$RELEASE_PHASE/evidence" --harbor-url "$RELEASE_HARBOR_URL"'''
-                              }
-                            } finally {
-                                archiveArtifacts artifacts: "${branch}/identity.json,${branch}/evidence/*.json,${branch}/evidence/*.jsonl,${branch}/evidence/.pipeline/candidate*,${branch}/evidence/.pipeline/candidate-stages/*,${branch}/evidence/reports/junit/*", allowEmptyArchive: true
-                            }
-                        }
-                    }
-                    stage("${branch}: Release Gate") {
-                        sh '''python3 "$RELEASE_CONTROL/release-promotion.py" review \
-                            --evidence "$RELEASE_PHASE/evidence/evidence.json" --policy "$RELEASE_CONTROL/policy.json" \
-                            --output "$RELEASE_PHASE/review.json"'''
-                        archiveArtifacts artifacts: "${branch}/evidence/*.json,${branch}/review.json", allowEmptyArchive: false
-                        def review = parseReleaseJson(readFile("${phase}/review.json"))
-                        if (branch == 'develop') {
-                            if (review.decision != 'PASS') { error('Lean develop SUCCESS gate blocked') }
-                        } else if (review.decision == 'NEEDS_APPROVAL') {
-                            if (prepareOnly) { error('Candidate preparation requires a passing gate without a new vulnerability exception') }
-                            sh '''rm -rf "$RELEASE_PHASE/approval-request-evidence"
-cp -R "$RELEASE_PHASE/evidence" "$RELEASE_PHASE/approval-request-evidence"
-cp "$RELEASE_PHASE/review.json" "$RELEASE_PHASE/approval-request-review.json"'''
-                            archiveArtifacts artifacts: "${branch}/approval-request-review.json,${branch}/approval-request-evidence/**", allowEmptyArchive: false
-                            def response
-                            timeout(time: 90, unit: 'MINUTES') {
-                                response = input(id: "${branch}-cve-exception", submitter: config.approvers.join(','),
-                                    submitterParameter: 'APPROVER', ok: 'Approve these exact findings',
-                                    message: "${branch} build #${number}: ${review.findings.size()} exact findings. Review the archived approval request. After approval the coordinator rescans the same immutable source/image; changed findings require a new request, and any signed exception then expires in 15 minutes.",
-                                    parameters: [text(name: 'REASON', defaultValue: '', description: 'Reason for accepting the listed findings')])
-                            }
-                            if (!response.REASON?.trim() || !config.approvers.contains(response.APPROVER)) {
-                                error('Exception approval identity/reason is invalid')
-                            }
-                            // Approval is never signed against evidence that sat idle while
-                            // waiting. Preserve the request, refresh all native scanner data,
-                            // and require the exact same finding identities.
-                            withCredentials([usernamePassword(credentialsId: config.harborCredentials,
-                                usernameVariable: 'HARBOR_USER', passwordVariable: 'HARBOR_PASS')]) {
-                                sh '''rm -f "$RELEASE_PHASE/evidence/trivy-native.json" \
-    "$RELEASE_PHASE/evidence/govulncheck-stream.jsonl" \
-    "$RELEASE_PHASE/evidence/govulncheck-native.json" \
-    "$RELEASE_PHASE/evidence/package-graphs.json" \
-    "$RELEASE_PHASE/evidence/harbor-native.json" \
-    "$RELEASE_PHASE/evidence/trivy.json" \
-    "$RELEASE_PHASE/evidence/govulncheck.json" \
-    "$RELEASE_PHASE/evidence/harbor.json" \
-    "$RELEASE_PHASE/evidence/evidence.json"
-python3 -IB "$RELEASE_CONTROL/release-evidence.py" scan \
-    --identity "$RELEASE_PHASE/identity.json" --source "$RELEASE_PHASE/source" \
-    --output "$RELEASE_PHASE/evidence" --harbor-url "$RELEASE_HARBOR_URL"
-python3 "$RELEASE_CONTROL/release-promotion.py" review \
-    --evidence "$RELEASE_PHASE/evidence/evidence.json" --policy "$RELEASE_CONTROL/policy.json" \
-    --output "$RELEASE_PHASE/revalidated-review.json"'''
-                            }
-                            def revalidated = parseReleaseJson(readFile("${phase}/revalidated-review.json"))
-                            if (revalidated.decision == 'NEEDS_APPROVAL') {
-                                if (review.findings.keySet().sort() != revalidated.findings.keySet().sort()) {
-                                    error('Exact findings changed during approval wait; a new review is required')
-                                }
-                            } else if (revalidated.decision != 'PASS') {
-                                error('Revalidated release gate blocked')
-                            }
-                            archiveArtifacts artifacts: "${branch}/revalidated-review.json,${branch}/evidence/*.json,${branch}/evidence/*.jsonl", allowEmptyArchive: false
-                            if (revalidated.decision == 'PASS') {
-                                return
-                            }
-                            writeFile file: "${phase}/approval-identity.json", text: JsonOutput.toJson([
-                                id: "${env.JOB_NAME}#${env.BUILD_NUMBER}:${branch}",
-                                approver: response.APPROVER, reason: response.REASON
-                            ])
-                            withCredentials([file(credentialsId: config.approvalKeyCredentials, variable: 'APPROVAL_KEY_FILE')]) {
-                                sh '''python3 "$RELEASE_CONTROL/release-promotion.py" approve \
-                                    --evidence "$RELEASE_PHASE/evidence/evidence.json" --policy "$RELEASE_CONTROL/policy.json" \
-                                    --identity "$RELEASE_PHASE/approval-identity.json" --approval-key-file "$APPROVAL_KEY_FILE" \
-                                    --output "$RELEASE_PHASE/approval.json"'''
-                            }
-                            archiveArtifacts artifacts: "${branch}/approval.json", allowEmptyArchive: false
-                        } else if (review.decision != 'PASS') { error('Release gate blocked') }
-                    }
-                }
-                return parseReleaseJson(readFile("${phase}/identity.json"))
-            }
+            def verifyPhase = phaseVerifier(config, root, control, prepareOnly, fetchCandidate)
 
             if (rebuilding) {
                 stage('Load Successful Published PROD Provenance') {
@@ -771,5 +572,214 @@ PY'''
           }
         }
       }
+    }
+}
+
+// Separate CPS methods keep the coordinator within the JVM method size limit.
+// Both stay inside the release workspace and the original credential scopes.
+private def loadTrustedControls(Map config, product, isolated, bindingRepair, committed105, prepareOnly, resumePrepared) {
+    stage('Load Trusted Release Controls') {
+        ['release-gate.py', 'release-evidence.py', 'xml_limits.py', 'release-promotion.py', 'release-preflight.py',
+         'release-finalization.py', 'release-finalize.sh', 'error-handler.sh', 'nexus-upload.sh', 'git-tag.sh',
+         'harbor-vulnerability-report.py', 'release-askpass.sh', 'release-recovery.py', 'release-rebuild.py',
+         'scanner-db-manager.py', 'release-isolated.py', 'release-registry.py',
+         'release-deploy.py', 'release-app-binding.py', 'release-binding-repair.py'].each { name ->
+            writeFile file: "control/${name}", text: libraryResource("scripts/common/${name}")
+        }
+        if (isolated && !(bindingRepair || committed105)) {
+            withCredentials([usernamePassword(credentialsId: 'shiba-app-release-harbor-pull',
+                  usernameVariable: 'REGISTRY_USER', passwordVariable: 'REGISTRY_PASSWORD')]) {
+                sh 'set +x; test -n "$REGISTRY_USER" && test -n "$REGISTRY_PASSWORD"'
+            }
+        }
+        if (prepareOnly || resumePrepared) {
+            writeFile file: 'control/release-prepared.py', text: libraryResource('scripts/common/release-prepared.py')
+        }
+        if (committed105) {
+            ['release-app-binding-committed.py', 'release-app-binding-committed-native.py',
+             'release-app-binding-committed-job.py', 'release-app-binding-finalize.py',
+             'release-app-binding-incident.py'].each { name ->
+                writeFile file: "control/${name}", text: libraryResource("scripts/common/${name}")
+            }
+        }
+        def commonStages = ['Checkout', 'Load Scripts', 'Detect', 'Early Capacity Admission', 'Secret Scan', 'Build', 'Test',
+            'Fast Contract Test', 'Dependency Scan', 'Package / Publish / Tag', 'Docker Build',
+            'Image Scan', 'Harbor Push', 'Harbor Vulnerability Report', 'Smoke Test',
+            'Deployment Verification — k3s', 'Declarative: Post Actions']
+        def developStages = ['Checkout', 'Load Scripts', 'Detect', 'Secret Scan', 'Build', 'Test',
+            'Package / Publish / Tag', 'Declarative: Post Actions']
+        writeFile file: 'control/policy.json', text: JsonOutput.toJson([
+            schema_version: 1, product: product, library_revision: config.libraryRevision,
+            jobs: [promotion: "${product}/develop", deployment: "${product}/prod"],
+            candidate_mode: true, compose_candidate_v2: true, develop_mode: 'lean-success-v1',
+            isolated_app_candidate_v1: isolated,
+            waivable_stages: ['Test', 'Fast Contract Test', 'Dependency Scan', 'Image Scan'],
+            required_stages: [promotion: developStages, deployment: commonStages],
+            required_scanners: ['trivy', 'govulncheck', 'harbor'],
+            max_evidence_age_seconds: 3600, max_build_age_seconds: 7200,
+            not_applicable_advisories: [[id: 'GO-2026-5932',
+                affected_package_prefix: 'golang.org/x/crypto/openpgp',
+                required_package_graphs: ['linux-arm64-nodynamic-tests',
+                    'linux-arm64-devseed-nodynamic-tests', 'linux-arm64-nodynamic-server'],
+                require_no_govuln_affected_package_finding: true]],
+            max_exception_seconds: 900, approvers: committed105 ? [config.binding105Approver] : config.approvers,
+            revoked_approval_ids: config.revokedApprovalIds ?: []
+        ])
+        // Resolve every later credential before scanning or claiming a release.
+        // Existence alone is insufficient for Secret File credentials: a
+        // malformed XML import can bind successfully to an empty key file.
+        if (bindingRepair || committed105) {
+            withCredentials([usernamePassword(credentialsId: config.jenkinsReadCredentials,
+                    usernameVariable: 'JENKINS_API_USER', passwordVariable: 'JENKINS_API_TOKEN')]) {
+                withEnv(["RELEASE_JENKINS_URL=${config.jenkinsApiUrl}", "RELEASE_DEPLOY_LABEL=${config.deploymentNodeLabel}", "RELEASE_LIBRARY_REVISION=${config.libraryRevision}"]) {
+                    sh 'python3 control/release-evidence.py check-routing --jenkins-url "$RELEASE_JENKINS_URL" --deployment-label "$RELEASE_DEPLOY_LABEL" --library-revision "$RELEASE_LIBRARY_REVISION"'
+                }
+            }
+        } else {
+            withCredentials([
+                usernamePassword(credentialsId: config.jenkinsReadCredentials,
+                    usernameVariable: 'JENKINS_API_USER', passwordVariable: 'JENKINS_API_TOKEN'),
+                usernamePassword(credentialsId: config.harborCredentials,
+                    usernameVariable: 'PREFLIGHT_HARBOR_USER', passwordVariable: 'PREFLIGHT_HARBOR_PASSWORD'),
+                usernamePassword(credentialsId: config.scmCredentials,
+                    usernameVariable: 'PREFLIGHT_SCM_USER', passwordVariable: 'PREFLIGHT_SCM_PASSWORD'),
+                usernamePassword(credentialsId: config.mergeCredentials,
+                    usernameVariable: 'PREFLIGHT_MERGE_USER', passwordVariable: 'PREFLIGHT_MERGE_PASSWORD'),
+                usernamePassword(credentialsId: config.finalizationWriterCredentials,
+                    usernameVariable: 'PREFLIGHT_WRITER_USER', passwordVariable: 'PREFLIGHT_WRITER_PASSWORD'),
+                usernamePassword(credentialsId: config.nexusCredentials,
+                    usernameVariable: 'PREFLIGHT_NEXUS_USER', passwordVariable: 'PREFLIGHT_NEXUS_PASSWORD'),
+                file(credentialsId: config.approvalKeyCredentials, variable: 'APPROVAL_KEY_FILE'),
+                file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
+                withEnv(["RELEASE_JENKINS_URL=${config.jenkinsApiUrl}", "RELEASE_DEPLOY_LABEL=${config.deploymentNodeLabel}", "RELEASE_LIBRARY_REVISION=${config.libraryRevision}"]) {
+                    sh 'python3 control/release-preflight.py'
+                    def routingCheck = 'python3 control/release-evidence.py check-routing --jenkins-url "$RELEASE_JENKINS_URL" --deployment-label "$RELEASE_DEPLOY_LABEL" --library-revision "$RELEASE_LIBRARY_REVISION"'
+                    sh (prepareOnly ? routingCheck + ' --configuration-only' : routingCheck)
+                }
+            }
+        }
+    }
+}
+
+private Closure phaseVerifier(Map config, root, control, prepareOnly, Closure fetchCandidate) {
+    return { String branch, Integer number, String expectedCommit ->
+        def phase = "${root}/${branch}"
+        withEnv(["RELEASE_PHASE=${phase}", "RELEASE_CONTROL=${control}",
+                 "RELEASE_BRANCH=${branch}", "RELEASE_BUILD=${number}",
+                 "RELEASE_JENKINS_URL=${config.jenkinsApiUrl}", "RELEASE_HARBOR_URL=${config.harborApiUrl}"]) {
+            stage("${branch}: Complete Build Evidence") {
+                sh 'mkdir -p "$RELEASE_PHASE"'
+                withCredentials([usernamePassword(credentialsId: config.jenkinsReadCredentials,
+                    usernameVariable: 'JENKINS_API_USER', passwordVariable: 'JENKINS_API_TOKEN')]) {
+                    if (branch == 'develop') {
+                        sh '''python3 "$RELEASE_CONTROL/release-evidence.py" inspect \
+                                    --jenkins-url "$RELEASE_JENKINS_URL" --branch develop \
+                                    --build "$RELEASE_BUILD" --lean-develop --output "$RELEASE_PHASE/identity.json"'''
+                    } else {
+                        sh '''python3 "$RELEASE_CONTROL/release-evidence.py" inspect \
+                                    --jenkins-url "$RELEASE_JENKINS_URL" --branch prod \
+                                    --build "$RELEASE_BUILD" --candidate-root "$RELEASE_PHASE/evidence" --output "$RELEASE_PHASE/identity.json"'''
+                    }
+                }
+                def identity = parseReleaseJson(readFile("${phase}/identity.json"))
+                if (expectedCommit && identity.commit != expectedCommit) { error('Checkout differs from expected release commit') }
+                dir("${phase}/source") {
+                    checkout([$class: 'GitSCM', branches: [[name: identity.commit]],
+                        userRemoteConfigs: [[url: 'https://github.com/ShibaDev2026/shiba-go-ditch-api-project.git',
+                            credentialsId: config.scmCredentials]]])
+                }
+                if (branch == 'develop') {
+                    sh '''python3 "$RELEASE_CONTROL/release-evidence.py" bind-source \
+                                --identity "$RELEASE_PHASE/identity.json" --source "$RELEASE_PHASE/source" \
+                                --output "$RELEASE_PHASE/evidence"'''
+                }
+            }
+            if (branch == 'prod') {
+                stage("${branch}: All Severity Scans") {
+                    fetchCandidate('prod/identity.json')
+                    try {
+                      withCredentials([usernamePassword(credentialsId: config.harborCredentials,
+                        usernameVariable: 'HARBOR_USER', passwordVariable: 'HARBOR_PASS')]) {
+                        sh '''python3 -IB "$RELEASE_CONTROL/release-evidence.py" scan \
+                                    --identity "$RELEASE_PHASE/identity.json" --source "$RELEASE_PHASE/source" \
+                                    --output "$RELEASE_PHASE/evidence" --harbor-url "$RELEASE_HARBOR_URL"'''
+                      }
+                    } finally {
+                        archiveArtifacts artifacts: "${branch}/identity.json,${branch}/evidence/*.json,${branch}/evidence/*.jsonl,${branch}/evidence/.pipeline/candidate*,${branch}/evidence/.pipeline/candidate-stages/*,${branch}/evidence/reports/junit/*", allowEmptyArchive: true
+                    }
+                }
+            }
+            stage("${branch}: Release Gate") {
+                sh '''python3 "$RELEASE_CONTROL/release-promotion.py" review \
+                            --evidence "$RELEASE_PHASE/evidence/evidence.json" --policy "$RELEASE_CONTROL/policy.json" \
+                            --output "$RELEASE_PHASE/review.json"'''
+                archiveArtifacts artifacts: "${branch}/evidence/*.json,${branch}/review.json", allowEmptyArchive: false
+                def review = parseReleaseJson(readFile("${phase}/review.json"))
+                if (branch == 'develop') {
+                    if (review.decision != 'PASS') { error('Lean develop SUCCESS gate blocked') }
+                } else if (review.decision == 'NEEDS_APPROVAL') {
+                    if (prepareOnly) { error('Candidate preparation requires a passing gate without a new vulnerability exception') }
+                    sh '''rm -rf "$RELEASE_PHASE/approval-request-evidence"
+cp -R "$RELEASE_PHASE/evidence" "$RELEASE_PHASE/approval-request-evidence"
+cp "$RELEASE_PHASE/review.json" "$RELEASE_PHASE/approval-request-review.json"'''
+                    archiveArtifacts artifacts: "${branch}/approval-request-review.json,${branch}/approval-request-evidence/**", allowEmptyArchive: false
+                    def response
+                    timeout(time: 90, unit: 'MINUTES') {
+                        response = input(id: "${branch}-cve-exception", submitter: config.approvers.join(','),
+                            submitterParameter: 'APPROVER', ok: 'Approve these exact findings',
+                            message: "${branch} build #${number}: ${review.findings.size()} exact findings. Review the archived approval request. After approval the coordinator rescans the same immutable source/image; changed findings require a new request, and any signed exception then expires in 15 minutes.",
+                            parameters: [text(name: 'REASON', defaultValue: '', description: 'Reason for accepting the listed findings')])
+                    }
+                    if (!response.REASON?.trim() || !config.approvers.contains(response.APPROVER)) {
+                        error('Exception approval identity/reason is invalid')
+                    }
+                    // Approval is never signed against evidence that sat idle while
+                    // waiting. Preserve the request, refresh all native scanner data,
+                    // and require the exact same finding identities.
+                    withCredentials([usernamePassword(credentialsId: config.harborCredentials,
+                        usernameVariable: 'HARBOR_USER', passwordVariable: 'HARBOR_PASS')]) {
+                        sh '''rm -f "$RELEASE_PHASE/evidence/trivy-native.json" \
+    "$RELEASE_PHASE/evidence/govulncheck-stream.jsonl" \
+    "$RELEASE_PHASE/evidence/govulncheck-native.json" \
+    "$RELEASE_PHASE/evidence/package-graphs.json" \
+    "$RELEASE_PHASE/evidence/harbor-native.json" \
+    "$RELEASE_PHASE/evidence/trivy.json" \
+    "$RELEASE_PHASE/evidence/govulncheck.json" \
+    "$RELEASE_PHASE/evidence/harbor.json" \
+    "$RELEASE_PHASE/evidence/evidence.json"
+python3 -IB "$RELEASE_CONTROL/release-evidence.py" scan \
+    --identity "$RELEASE_PHASE/identity.json" --source "$RELEASE_PHASE/source" \
+    --output "$RELEASE_PHASE/evidence" --harbor-url "$RELEASE_HARBOR_URL"
+python3 "$RELEASE_CONTROL/release-promotion.py" review \
+    --evidence "$RELEASE_PHASE/evidence/evidence.json" --policy "$RELEASE_CONTROL/policy.json" \
+    --output "$RELEASE_PHASE/revalidated-review.json"'''
+                    }
+                    def revalidated = parseReleaseJson(readFile("${phase}/revalidated-review.json"))
+                    if (revalidated.decision == 'NEEDS_APPROVAL') {
+                        if (review.findings.keySet().sort() != revalidated.findings.keySet().sort()) {
+                            error('Exact findings changed during approval wait; a new review is required')
+                        }
+                    } else if (revalidated.decision != 'PASS') {
+                        error('Revalidated release gate blocked')
+                    }
+                    archiveArtifacts artifacts: "${branch}/revalidated-review.json,${branch}/evidence/*.json,${branch}/evidence/*.jsonl", allowEmptyArchive: false
+                    if (revalidated.decision == 'PASS') {
+                        return
+                    }
+                    writeFile file: "${phase}/approval-identity.json", text: JsonOutput.toJson([
+                        id: "${env.JOB_NAME}#${env.BUILD_NUMBER}:${branch}",
+                        approver: response.APPROVER, reason: response.REASON
+                    ])
+                    withCredentials([file(credentialsId: config.approvalKeyCredentials, variable: 'APPROVAL_KEY_FILE')]) {
+                        sh '''python3 "$RELEASE_CONTROL/release-promotion.py" approve \
+                                    --evidence "$RELEASE_PHASE/evidence/evidence.json" --policy "$RELEASE_CONTROL/policy.json" \
+                                    --identity "$RELEASE_PHASE/approval-identity.json" --approval-key-file "$APPROVAL_KEY_FILE" \
+                                    --output "$RELEASE_PHASE/approval.json"'''
+                    }
+                    archiveArtifacts artifacts: "${branch}/approval.json", allowEmptyArchive: false
+                } else if (review.decision != 'PASS') { error('Release gate blocked') }
+            }
+        }
+        return parseReleaseJson(readFile("${phase}/identity.json"))
     }
 }
