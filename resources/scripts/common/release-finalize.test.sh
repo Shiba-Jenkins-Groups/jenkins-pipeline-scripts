@@ -38,6 +38,7 @@ EOF
 # Nexus upload 只驗證呼叫契約，不連外。
 cat > "${BIN}/curl" <<'EOF'
 #!/usr/bin/env bash
+if [[ -n "${TRACE:-}" ]]; then printf 'upload\n' >> "$TRACE"; fi
 exit 0
 EOF
 chmod +x "${BIN}/curl"
@@ -52,6 +53,65 @@ export NEXUS_CRED_USR=test NEXUS_CRED_PSW=test
 export GITHUB_CREDENTIALS_USR=test GITHUB_CREDENTIALS_PSW=test
 GIT_COMMIT="$(git -C "${WORKSPACE}" rev-parse HEAD)"
 
+# 在拋棄式工作區實測協調器使用的 helper。模擬 /tmp 禁止執行及標籤查詢失敗。
+CONTROL="$TEST_ROOT/trusted control"
+mkdir "$CONTROL"
+cp "$SCRIPT_DIR"/{release-finalize.sh,git-tag.sh,release-askpass.sh,error-handler.sh,nexus-upload.sh} "$CONTROL/"
+chmod 700 "$CONTROL/release-askpass.sh"
+export ORIGINAL_GIT="$(command -v git)" TRACE="$TEST_ROOT/events"
+cat > "${BIN}/git" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+if [[ -n "${EXPECTED_HELPER:-}" && ( "$1" == ls-remote || "$1" == push ) ]]; then
+    printf '%s\n' "$1" >> "$TRACE"
+    [[ "${GIT_ASKPASS:-}" -ef "$EXPECTED_HELPER" ]] || exit 126
+    [[ "$("$GIT_ASKPASS" "Username")" == test && "$("$GIT_ASKPASS" "Password")" == test ]] || exit 126
+    if [[ "$1" == ls-remote && "${FAIL_LOOKUP:-}" == yes ]]; then exit 128; fi
+    if [[ "$1" == ls-remote && "${FAIL_LOOKUP:-}" == second ]] && grep -q '^upload$' "$TRACE"; then exit 128; fi
+fi
+exec "$ORIGINAL_GIT" "$@"
+EOF
+chmod 700 "${BIN}/git"
+(
+    export GIT_ASKPASS="$CONTROL/release-askpass.sh" EXPECTED_HELPER="$CONTROL/release-askpass.sh"
+    export RELEASE_GIT_USER=read-only RELEASE_GIT_PASSWORD=read-only
+    chmod 600 "$GIT_ASKPASS"
+    if bash "$CONTROL/release-finalize.sh" >"$TEST_ROOT/permission.log" 2>&1; then
+        echo 'FAIL: non-executable helper was accepted' >&2
+        exit 1
+    fi
+    test ! -e "$TRACE"
+    chmod 700 "$GIT_ASKPASS"
+    cp "$GIT_ASKPASS" "$WORKSPACE/release-askpass.sh"
+    if GIT_ASKPASS="$WORKSPACE/release-askpass.sh" bash "$CONTROL/release-finalize.sh" >"$TEST_ROOT/path.log" 2>&1; then
+        echo 'FAIL: helper from product checkout was accepted' >&2
+        exit 1
+    fi
+    test ! -e "$TRACE"
+    rm "$WORKSPACE/release-askpass.sh"
+    if FAIL_LOOKUP=yes bash "$CONTROL/release-finalize.sh" >"$TEST_ROOT/failure.log" 2>&1; then
+        echo 'FAIL: failed remote query was treated as absence' >&2
+        exit 1
+    fi
+    [[ "$(cat "$TRACE")" == ls-remote ]] || { echo 'FAIL: lookup did not stop publication' >&2; exit 1; }
+    test ! -e "$WORKSPACE/.pipeline/release-manifest.env"
+    test -z "$(git --git-dir="$REMOTE" tag -l)"
+    : > "$TRACE"
+    if FAIL_LOOKUP=second bash "$CONTROL/release-finalize.sh" >"$TEST_ROOT/second.log" 2>&1; then
+        echo 'FAIL: second lookup failed but publication continued' >&2
+        exit 1
+    fi
+    [[ "$(cat "$TRACE")" == $'ls-remote\nupload\nls-remote' ]]
+    test ! -e "$WORKSPACE/.pipeline/release-manifest.env"
+    test -z "$(git --git-dir="$REMOTE" tag -l)"
+    : > "$TRACE"
+    bash "$CONTROL/release-finalize.sh"
+    [[ "$(cat "$TRACE")" == $'ls-remote\nupload\nls-remote\npush' ]]
+    test -x "$GIT_ASKPASS"
+    test "$RELEASE_GIT_USER" = read-only
+)
+# 未使用協調器的呼叫端仍沿用原有方式。測試用相同 commit 的既有標籤。
+export DO_ARTIFACT_PUBLISH=false
 bash "${SCRIPT_DIR}/release-finalize.sh"
 test "$(git --git-dir="${REMOTE}" rev-list -n 1 v1.2.3)" = "${GIT_COMMIT}"
 test "$(git --git-dir="${REMOTE}" for-each-ref --format='%(taggername)' refs/tags/v1.2.3)" = 'Jenkins Release'

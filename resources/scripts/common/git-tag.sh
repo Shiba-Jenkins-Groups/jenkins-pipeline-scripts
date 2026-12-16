@@ -23,7 +23,18 @@ ASKPASS_EOF
 
 _git_with_askpass() {
     local askpass
-    askpass="$(_make_git_askpass)"
+    # The coordinator already installed this executable in its trusted control
+    # directory. Never execute a replacement from /tmp or the product checkout.
+    if [[ "${GIT_ASKPASS:-}" == */release-askpass.sh ]]; then
+        askpass="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)" || return 1
+        askpass="${askpass}/release-askpass.sh"
+        [[ -f "$askpass" && ! -L "$askpass" && -x "$askpass" && "$askpass" -ef "$GIT_ASKPASS" ]] || return 1
+        GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+            RELEASE_GIT_USER="${GITHUB_CREDENTIALS_USR:?}" \
+            RELEASE_GIT_PASSWORD="${GITHUB_CREDENTIALS_PSW:?}" "$@" || return "$?"
+        return 0
+    fi
+    askpass="$(_make_git_askpass)" || return 1
     # 展開當下的隨機路徑，避免 RETURN 時 local 變數已離開作用域。
     # shellcheck disable=SC2064
     trap "rm -f '${askpass}'" RETURN
@@ -35,9 +46,11 @@ _git_with_askpass() {
 
 remote_tag_commit() {
     local tag="${1:?tag is required}" remote_url output
-    remote_url="$(git remote get-url origin)"
+    remote_url="$(git remote get-url origin)" || return 1
+    # A command substitution may run with errexit disabled. Only a successful
+    # lookup with no matching ref establishes absence.
     output="$(_git_with_askpass git ls-remote --tags "${remote_url}" \
-        "refs/tags/${tag}" "refs/tags/${tag}^{}")"
+        "refs/tags/${tag}" "refs/tags/${tag}^{}")" || return "$?"
     awk -v peeled="refs/tags/${tag}^{}" -v direct="refs/tags/${tag}" \
         '$2 == peeled { print $1; found=1; exit } $2 == direct { fallback=$1 } END { if (!found && fallback) print fallback }' \
         <<<"${output}"
@@ -81,11 +94,11 @@ resolve_git_tag() {
 push_git_tag() {
     local tag="${1}"
     local remote_url
-    remote_url="$(git remote get-url origin)"
+    remote_url="$(git remote get-url origin)" || return 1
 
     local head remote_commit local_commit
-    head="$(git rev-parse HEAD)"
-    remote_commit="$(remote_tag_commit "${tag}")"
+    head="$(git rev-parse HEAD)" || return 1
+    remote_commit="$(remote_tag_commit "${tag}")" || return "$?"
     if [[ -n "${remote_commit}" ]]; then
         if [[ "${remote_commit}" == "${head}" ]]; then
             echo "[git-tag] Tag already exists on this commit: ${tag}"
@@ -111,7 +124,7 @@ push_git_tag() {
 
     # 憑證以 GIT_ASKPASS 提供（走 env，不塞進 URL）——避免 token 洩漏於
     # `ps` 的 command args（世界可讀，Jenkins console mask 不涵蓋）與 git push 失敗訊息。
-    _git_with_askpass git push "${remote_url}" "refs/tags/${tag}"
+    _git_with_askpass git push "${remote_url}" "refs/tags/${tag}" || return "$?"
 
     echo "[git-tag] Pushed tag: ${tag}"
 }
