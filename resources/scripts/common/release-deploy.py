@@ -202,6 +202,11 @@ def request_identity(signed, key, now):
             and final.get('commit') == request['commit'] and final.get('digest') == request['digest']
             and final.get('version') == request['version'] and final.get('evidence_sha256') == request['evidence_sha256'],
             'deployment requires matching verified finalization')
+    if 'preclaim_135' in request:
+        spec = importlib.util.spec_from_file_location('preclaim', Path(__file__).with_name('release-preclaim-135.py'))
+        preclaim = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(preclaim)
+        preclaim.validate_owner(signed, key, now)
     if "recovery" in request:
         failed_recovery_identity(request, key)
     return request
@@ -322,6 +327,8 @@ def image_identity(request):
     require(labels.get("org.opencontainers.image.revision") == request["commit"]
             and labels.get("app.version") == request["version"] and labels.get("app.branch") == "prod"
             and labels.get("app.name") == gate.PRODUCT, "candidate image metadata mismatch")
+    if 'preclaim_135' in request:
+        require(image['Id'] == request['preclaim_135']['payload']['image_id'], 'different published OCI config')
     return image["Id"]
 
 
@@ -470,6 +477,8 @@ def verify_preload(receipt, signed, key, image_id, previous, runtime, state, eng
 
 def execute(signed, key, source, runtime, state, engine_id, now, output, *, preload=None):
     request = request_identity(signed, key, now)
+    if 'preclaim_135' in request:
+        require(preload is not None, 'published #271 requires a signed image preload')
     require(sys.platform == "darwin", "runtime runner must be on the configured macOS owner host")
     require(runtime.is_absolute() and runtime.resolve() == runtime and runtime.is_dir(), "invalid fixed runtime root")
     require((runtime / ".env.prod").is_file(), "PROD runtime env file missing")

@@ -190,3 +190,9 @@ missing annotated tag, archive signed evidence in Nexus and dispatch one
 owner deployment. The delivery receipt must report a verified new archive.
 Keep the original failure, incident plan, incident result, automatic archive
 receipt and owner result together. A partial write requires separate review.
+
+## 1.1.61 已入庫、尚未領取部署的單次續接
+
+僅限固定協調器 #311、原 #310、Owner #135、來源 #456 和 prod #271。先由 Jenkins 查驗原排程、原始簽章、當時的政策判定、原始時間、成功入庫及沒有部署回執。#135 失敗在部署狀態登記之前，故沒有可用的已領取失敗簽章。該特例不可用於已領取、已啟動切換或不明狀態。
+
+[專用驗證入口](../resources/scripts/common/release-preclaim-135.py) 保留原提交、合併、候選、入庫和失敗紀錄。只讀 Git 分支和標籤、Nexus 原二進位檔與封存，核對同一 Harbor 摘要及其 OCI 設定。以受限節點、受管漏洞庫執行 Trivy、govulncheck 和 Harbor。三份本次報告須全部通過，無豁免。使用原簽章時間檢查歷史判定，禁止拿歷史簽章授權目前部署。另簽本次查驗回執，效期取十五分鐘、掃描時效和本批供應期限三者的最早截止。持久化單次領取回執後只可交給 #136。任一項失敗即停，保留原紀錄。不得重建、推送、改標籤、改寫原證據或調整正常時效門檻。

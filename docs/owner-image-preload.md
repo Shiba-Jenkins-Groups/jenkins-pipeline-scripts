@@ -15,3 +15,7 @@
 以 Python 3.11 以上執行 `release-image-preload.test.py`、`release-deploy.test.py`、`release-recovery.test.py`、`release-app-binding-rollback.test.py`、`release-provisional-rollback-job.test.py` 和 `release-owner-library-routing.test.py`。測試檔均在 `resources/scripts/common`。暫存目錄使用目前帳號擁有的私人路徑，避免由其他使用者可寫入的上層目錄。以 Groovy 執行同目錄的 `release-normal-app-binding.test.groovy` 與 `release-provisional-rollback-job.test.groovy`，第一參數為 Library 根目錄。
 
 2026-12-13 的一次性 Apple Virtualization.framework VM 使用無外部網卡的 LinuxKit、空白 Docker 引擎和迴圈 Registry v2，僅提供兩份合成 OCI 映像。以獨立測試簽章與臨時用戶驗證預載、重用、拒絕、正常停機及舊版映像原摘要重啟。由隔離測試器負責容器停啟。這只涵蓋映像交接，未經共用 Harbor、真實 App、資料庫或正式事故回退。精簡回執為本機 `validation/shared-cutover-readiness/owner-preload-local-20261213.json`。
+
+### 已入庫候選的預載
+
+受管設定將 App Owner 的預載與既有唯讀憑證綁定到同一份 JCasC 定義與工作設定。只有 [#135 領取前失敗](release-recovery.md#1161-已入庫尚未領取部署的單次續接) 這次額外允許由 #311 簽給 #136 的查驗。Owner 先驗簽，再以原摘要預載並核對 OCI 設定 ID、原版運作身分及部署尚未被領取。缺少預載回執時禁止領取。一般發布、已有失敗領取紀錄的復原及回退沿用各自原有契約。

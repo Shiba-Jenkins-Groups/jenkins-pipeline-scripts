@@ -34,6 +34,13 @@ def call(Map config = [:]) {
     // This hint chooses only a read-only verifier. No runtime action is chosen
     // until that verifier has authenticated the complete signed request.
     def requestKind = parseReleaseJson(params.SIGNED_RELEASE_REQUEST)?.payload?.kind
+    def original271 = parseReleaseJson(params.SIGNED_RELEASE_REQUEST)?.payload?.containsKey('preclaim_135')
+    if (original271 && (requestKind != 'deployment' || env.BUILD_NUMBER != '136' ||
+          causes[0].upstreamBuild?.toString() != '311' || config.imagePreload != true ||
+          config.harborPullCredentials != 'shiba-app-release-harbor-pull' ||
+          !(causes[0]._class in ['hudson.model.Cause$UpstreamCause', 'org.jenkinsci.plugins.workflow.support.steps.build.BuildUpstreamCause']))) {
+        error('Published #271 requires #311, owner #136 and isolated pull credentials')
+    }
     def bindingRepair = requestKind == 'app-binding-repair'
     def committedKind = 'app-binding-105-committed-continuation/v1'
     def committed105 = requestKind in [committedKind, committedKind + '/observe']
@@ -69,6 +76,10 @@ def call(Map config = [:]) {
                             }
                             writeFile file: 'binding-105-history.json', text: history105
                             writeFile file: 'control/binding-105-approvers.json', text: JsonOutput.toJson([config.binding105Approver])
+                        }
+                        if (original271) {
+                            writeFile file: 'control/release-preclaim-135.py',
+                                text: libraryResource('scripts/common/release-preclaim-135.py')
                         }
                         writeFile file: 'request.json', text: params.SIGNED_RELEASE_REQUEST
                         withCredentials([file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {

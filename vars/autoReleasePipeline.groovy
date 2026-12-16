@@ -129,6 +129,12 @@ def call(Map config = [:]) {
         requestedBuild in ['456', '457'] && authorizedUser == 'claude-code-use')) {
         error('Only the reviewed #309 continuation may reuse #271')
     }
+    if ((env.BUILD_NUMBER == '311' || recoverCoordinator == '310' || recoverOwner == '135') &&
+        !(isolated && env.BUILD_NUMBER == '311' && deploymentRecovery && recoverCoordinator == '310' &&
+          recoverOwner == '135' && authorizedUser == 'claude-code-use' && requestedBuild == '456' &&
+          requestedCommit == 'b3786a47f6157ce0f6f8a734e89e20ba18e9bbc5')) {
+        error('The pre-claim continuation requires the exact original release and owner')
+    }
     if (isolated && config.harborApiUrl != 'http://host.docker.internal:9290') {
         error('Unexpected isolated Harbor endpoint')
     }
@@ -224,6 +230,10 @@ def call(Map config = [:]) {
                 return
             }
 
+            if (deploymentRecovery && recoverOwner == '135') {
+                revalidatePreclaim135(config, control.toString(), fetchCandidate)
+                return
+            }
             if (deploymentRecovery) {
                 // A finalized artifact is never rebuilt, re-promoted or re-tagged.
                 // Original gates and their original expiration remain in force.
@@ -900,5 +910,138 @@ private def checkIncidentArchive309() {
         receipt.binary_sha256 != '4e92a53d8a587cb23d9865e8088f8a5910c10aced7fc60a7bd03ba9d44c8de8b' ||
         receipt.image_digest != 'sha256:66e15fa7825d76b024bdad7162f56a9fe3eeb31ea89b866ab785ba8d75f007c1') {
         error('Original product delivery was not archived and verified')
+    }
+}
+
+// This check is limited to the published #271 which failed before #135 could claim it.
+// Pull originals from the owning Jenkins artifact managers, never an operator-supplied URL.
+@NonCPS
+private static Map published135(org.jenkinsci.plugins.workflow.support.steps.build.RunWrapper wrapper) {
+    def active = wrapper.rawBuild
+    def job = active.parent
+    def j = jenkins.model.Jenkins.get()
+    String app = 'shiba-go-ditch-api-project'
+    def owner = j.getItemByFullName("shiba-release-automation/${app}-prod-deploy".toString())
+    def prod = j.getItemByFullName(app + '/prod')
+    def dev = j.getItemByFullName(app + '/develop')
+    if (job.fullName != "shiba-release-automation/${app}-auto-release" || active.number != 311 ||
+        !active.isBuilding() || !job.lastBuild.is(active) || owner.nextBuildNumber != 136 ||
+        prod.nextBuildNumber != 272 || dev.nextBuildNumber != 457) {
+        throw new IllegalStateException('Unexpected incident job coordinates')
+    }
+    def prior = job.getBuildByNumber(310)
+    def failed = owner.getBuildByNumber(135)
+    for (def row in [[job.getBuildByNumber(309),2707L,'FAILURE',0], [prior,2725L,'FAILURE',0],
+                     [dev.getBuildByNumber(456),2700L,'SUCCESS',0], [prod.getBuildByNumber(271),2710L,'SUCCESS',309],
+                     [failed,2730L,'FAILURE',310]]) {
+        def run = row[0]
+        def cause = run?.getCause(hudson.model.Cause.UpstreamCause)
+        if (run == null || run.isBuilding() || run.queueId != row[1] || run.result.toString() != row[2] ||
+            (row[3] && (run.causes.size() != 1 || cause?.upstreamProject != job.fullName ||
+                cause?.upstreamBuild != row[3]))) {
+            throw new IllegalStateException('Incident ancestry mismatch')
+        }
+    }
+    def root = prior.artifactManager.root()
+    def child = failed.artifactManager.root()
+    for (String name in ['runtime-receipt.json','image-preload.json','app-binding-failure.json']) {
+        if (child.child(name).exists()) { throw new IllegalStateException('Original owner already ran') }
+    }
+    Map result = [:]
+    int total = 0
+    for (String name in ['control/policy.json',
+                         'promotion.json',
+                         'finalization.json',
+                         'deployment-request.json',
+                         'nexus-delivery-evidence.json',
+                         'incident-309-result.json',
+                         'prod/identity.json',
+                         'develop/identity.json',
+                         'develop/evidence/evidence.json',
+                         'prod/evidence/evidence.json',
+                         'prod/evidence/govulncheck-native.json',
+                         'prod/evidence/govulncheck-stream.jsonl',
+                         'prod/evidence/govulncheck.json',
+                         'prod/evidence/harbor-native.json',
+                         'prod/evidence/harbor.json',
+                         'prod/evidence/package-graphs.json',
+                         'prod/evidence/trivy-native.json',
+                         'prod/evidence/trivy.json',
+                         'owner/request.json',
+                         'owner/identity.json']) {
+        def file = name.startsWith('owner/') ? child.child(name.substring(6)) : root.child(name)
+        if (!file.isFile() || file.length() < 1 || file.length() > 1048576L) {
+            throw new IllegalStateException('Unexpected historical file')
+        }
+        byte[] data = file.open().withCloseable { input -> input.readNBytes(1048577) }
+        total += data.length
+        if (data.length != file.length() || total > 2097152) {
+            throw new IllegalStateException('Incomplete historical archive')
+        }
+        result[name] = java.util.Base64.getEncoder().encodeToString(data)
+    }
+    return result
+}
+
+private def revalidatePreclaim135(Map config, String control, Closure fetchCandidate) {
+    stage('Verify published #271 and pre-claim owner failure') {
+        ['release-preclaim-135.py','release-nexus-evidence.py'].each { name ->
+            writeFile file: "control/${name}", text: libraryResource("scripts/common/${name}")
+        }
+        published135(currentBuild).each { name, content ->
+            writeFile file: "owner-135/original/${name}", text: content, encoding: 'Base64'
+        }
+        sh 'python3 -IB control/scanner-db-manager.py --isolated --output scanner-db-receipt.json'
+        withCredentials([usernamePassword(credentialsId: config.jenkinsReadCredentials,
+                usernameVariable: 'JENKINS_API_USER', passwordVariable: 'JENKINS_API_TOKEN')]) {
+            withEnv(["RELEASE_JENKINS_URL=${config.jenkinsApiUrl}"]) {
+                sh '''set -eu
+mkdir -p develop prod
+python3 -IB control/release-evidence.py inspect --jenkins-url "$RELEASE_JENKINS_URL" --branch develop --build 456 --lean-develop --output develop/identity.json
+python3 -IB control/release-evidence.py inspect --jenkins-url "$RELEASE_JENKINS_URL" --branch prod --build 271 --candidate-root "$PWD/prod/evidence" --output prod/identity.json'''
+            }
+        }
+        ['develop':'b3786a47f6157ce0f6f8a734e89e20ba18e9bbc5','prod':'1f6a4121d23d26f4600da70c9c76cc346c2ad088'].each { branch, commit ->
+            if (parseReleaseJson(readFile("${branch}/identity.json")).commit != commit) { error('Published source changed') }
+            dir("${branch}/source") {
+                checkout([$class: 'GitSCM', branches: [[name: commit]], userRemoteConfigs: [
+                    [url: 'https://github.com/ShibaDev2026/shiba-go-ditch-api-project.git', credentialsId: config.scmCredentials]]])
+            }
+        }
+        sh 'python3 -IB control/release-evidence.py bind-source --identity "$PWD/develop/identity.json" --source "$PWD/develop/source" --output "$PWD/develop/evidence"'
+        withCredentials([file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
+            withEnv(["FINALIZATION_STATE=${config.finalizationStateDirectory}"]) {
+                sh 'python3 -IB control/release-preclaim-135.py prepare'
+            }
+        }
+        archiveArtifacts artifacts: 'owner-135-plan.json,scanner-db-receipt.json', allowEmptyArchive: false
+    }
+    stage('Rescan original #271 digest') {
+        fetchCandidate('prod/identity.json')
+        withCredentials([usernamePassword(credentialsId: config.harborCredentials,
+                usernameVariable: 'HARBOR_USER', passwordVariable: 'HARBOR_PASS')]) {
+            withEnv(["RELEASE_HARBOR_URL=${config.harborApiUrl}"]) {
+                sh 'python3 -IB control/release-evidence.py scan --identity "$PWD/prod/identity.json" --source "$PWD/prod/source" --output "$PWD/prod/evidence" --harbor-url "$RELEASE_HARBOR_URL"'
+            }
+        }
+    }
+    stage('Sign separate #271 revalidation and original archive readback') {
+        withCredentials([file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE'),
+                usernamePassword(credentialsId: config.scmCredentials, usernameVariable: 'RELEASE_GIT_USER', passwordVariable: 'RELEASE_GIT_PASSWORD'),
+                usernamePassword(credentialsId: config.nexusCredentials, usernameVariable: 'NEXUS_CRED_USR', passwordVariable: 'NEXUS_CRED_PSW')]) {
+            withEnv(["FINALIZATION_STATE=${config.finalizationStateDirectory}", "NEXUS_BASE_URL=${config.nexusBaseUrl}",
+                     "GIT_ASKPASS=${control}/release-askpass.sh", 'GIT_TERMINAL_PROMPT=0']) {
+                sh '''set -eu
+chmod 700 "$GIT_ASKPASS"
+python3 -IB control/release-preclaim-135.py handoff'''
+            }
+        }
+        archiveArtifacts artifacts: 'owner-135-revalidation.json,deployment-request.json,promotion.json,finalization.json,nexus-delivery-evidence.json', allowEmptyArchive: false
+    }
+    stage('Preload and deploy signed #271 through owner #136') {
+        def deployed = build(job: config.deploymentJob, wait: true, propagate: false, parameters: [
+            text(name: 'SIGNED_RELEASE_REQUEST', value: readFile('deployment-request.json'))])
+        currentBuild.description = "1.1.61 prod #271 original digest, owner #${deployed.number}"
+        if (deployed.number != 136 || deployed.result != 'SUCCESS') { error('Owner #136 did not confirm deployment') }
     }
 }
