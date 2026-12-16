@@ -2,7 +2,9 @@
 """Trusted coordinator adapters for completed Jenkins builds and native scans."""
 import argparse
 import base64
+import contextlib
 import datetime as dt
+import errno
 import hashlib
 import importlib.util
 import json
@@ -743,20 +745,38 @@ def package_graph(source, go, go_env, go_version, evidence):
         "go_version": go_version, "graphs": graphs}
 
 
+@contextlib.contextmanager
+def scan_step(step):
+    """Keep the failing step without logging exception text, paths or scanner output."""
+    try:
+        yield
+    except gate.InvalidEvidence:
+        raise
+    except Exception as exc:
+        reason = 'invalid-input' if isinstance(exc, (KeyError, ValueError)) else 'error'
+        if isinstance(exc, OSError):
+            reason = errno.errorcode.get(exc.errno, 'io-error')
+        raise gate.InvalidEvidence(f'isolated scan failed: {step} ({reason})') from None
+
+
 def isolated_scan(adapter, evidence, source, root, env):
-    db = module('isolated_scanner_db', 'scanner-db-manager.py')
-    batch = db.verify_isolated()
-    raw = (adapter.MOUNT / 'refresh.json').read_bytes()
-    require(hashlib.sha256(raw).hexdigest() == batch['batch_sha256'],
-            'scanner supply changed before dependency check')
-    proof = db.document(raw)
-    receipt = evidence.get('dependency_receipt')
-    require(receipt and receipt['sdk_sha256'] == batch['go']['sdk_sha256']
-            and proof.get('dependencies') == {k:receipt['inputs'][k] for k in ('go.mod','go.sum')},
-            'candidate dependency inputs were not provisioned')
-    candidate_image(evidence, adapter.verified(evidence))
-    raw_trivy, version = adapter.scan_image(evidence, root, run, env, batch, gate.SEVERITIES)
-    with adapter.offline_go(batch, source, run, GOVULNCHECK_PACKAGE) as (raw_go, go, safe, go_version):
+    with scan_step('scanner-batch'):
+        db = module('isolated_scanner_db', 'scanner-db-manager.py')
+        batch = db.verify_isolated()
+        raw = (adapter.MOUNT / 'refresh.json').read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == batch['batch_sha256'],
+                'scanner supply changed before dependency check')
+        proof = db.document(raw)
+        receipt = evidence.get('dependency_receipt')
+        require(receipt and receipt['sdk_sha256'] == batch['go']['sdk_sha256']
+                and proof.get('dependencies') == {k:receipt['inputs'][k] for k in ('go.mod','go.sum')},
+                'candidate dependency inputs were not provisioned')
+    with scan_step('candidate-oci'):
+        candidate_image(evidence, adapter.verified(evidence))
+    with scan_step('trivy'):
+        raw_trivy, version = adapter.scan_image(evidence, root, run, env, batch, gate.SEVERITIES)
+    with (scan_step('offline-go'),
+          adapter.offline_go(batch, source, run, GOVULNCHECK_PACKAGE) as (raw_go, go, safe, go_version)):
         graphs = package_graph(source, go, safe, go_version, evidence)
         configs = [m['config'] for m in stream_objects(raw_go) if 'config' in m]
         require(len(configs) == 1 and configs[0]['db'] == safe['GOVULNDB']

@@ -164,7 +164,9 @@ def offline_go(batch, source, run, expected):
     db = (MOUNT / 'scanner' / 'go-db').as_uri()
     require(pins['sdk'] == 'go1.27.5' and pins['govulncheck_version'] == expected.split('@')[1],
             'incompatible source scanner')
-    with tempfile.TemporaryDirectory() as tmp:
+    # The worker's /tmp is small and noexec. Keep the verified SDK and Go's
+    # own scratch space on the private job mount, outside the source checkout.
+    with tempfile.TemporaryDirectory(dir=workspace(), prefix='.scan-go-') as tmp:
         with archive.open('rb') as src, scanner.open('rb') as exe:
             require(hashlib.file_digest(src, 'sha256').hexdigest() == pins['sdk_sha256']
                     and hashlib.file_digest(exe, 'sha256').hexdigest() == pins['govulncheck_sha256'],
@@ -177,7 +179,8 @@ def offline_go(batch, source, run, expected):
                     package.extract(entry, tmp, filter='data')
         sdk = Path(tmp) / 'go'
         go = str(sdk / 'bin/go')
-        env = dict(HOME=tmp, PATH=str(sdk/'bin')+':/usr/bin:/bin', GOROOT=str(sdk), GOENV='off',
+        env = dict(HOME=tmp, TMPDIR=tmp, GOTMPDIR=tmp,
+                   PATH=str(sdk/'bin')+':/usr/bin:/bin', GOROOT=str(sdk), GOENV='off',
                    GOWORK='off', GOPROXY='off', GOVCS='*:off', GOTOOLCHAIN='local', GOFLAGS='-mod=readonly',
                    GOCACHE=tmp+'/build', GOMODCACHE=str(MOUNT/'gomodcache'), GOOS='linux',
                    GOARCH='arm64', CGO_ENABLED='0', GOVULNDB=db, LANG='C.UTF-8')

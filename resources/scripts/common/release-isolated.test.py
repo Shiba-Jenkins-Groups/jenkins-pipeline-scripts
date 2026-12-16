@@ -1,6 +1,7 @@
 """LOCAL only. No external requests, releases or controller changes."""
 import copy
 import contextlib
+import errno
 import hashlib
 import http.client
 import importlib.util
@@ -145,8 +146,19 @@ class Isolated(unittest.TestCase):
         pins=dict(go=dict(sdk='go1.27.5',sdk_sha256=sha(arc),govulncheck_sha256=sha(scanner),
                           govulncheck_version='v1.10.0'))
         calls=[]
+        source = self.root/'prod'/'source'
+        source.mkdir(parents=True)
         def run(cmd,cwd,env):
             calls.append(cmd)
+            tmp = Path(env['HOME'])
+            self.assertEqual(cwd, source)
+            self.assertEqual(tmp.parent, self.root)
+            self.assertEqual(tmp.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(Path(env['GOROOT']), tmp/'go')
+            self.assertEqual(Path(env['GOCACHE']), tmp/'build')
+            self.assertEqual(Path(env['GOMODCACHE']), self.home/'gomodcache')
+            for name in ('TMPDIR', 'GOTMPDIR'):
+                self.assertEqual(Path(env[name]), tmp)
             self.assertEqual(env['GOPROXY'],'off')
             self.assertEqual(env['GOVCS'],'*:off')
             self.assertEqual(env['GOTOOLCHAIN'],'local')
@@ -155,16 +167,40 @@ class Isolated(unittest.TestCase):
                 return 'go version go1.27.5 linux/arm64'
             return '{}'
         def offline():
-            return iso.offline_go(pins,self.root,run,a.GOVULNCHECK_PACKAGE)
-        with patch.object(iso,'MOUNT',self.home), patch.dict(os.environ,HARBOR_PASS='not-exported'):
+            return iso.offline_go(pins,source,run,a.GOVULNCHECK_PACKAGE)
+        with (patch.object(iso,'MOUNT',self.home), patch.dict(os.environ,HARBOR_PASS='not-exported'),
+              patch.object(tempfile, 'tempdir', str(self.home/'no-system-scratch'))):
             with offline() as (_,go,env,_):
                 self.assertTrue(Path(go).is_file())
                 self.assertEqual(calls[1][1:],['mod','verify'])
                 self.assertEqual(calls[2][1:],['-db',env['GOVULNDB'],'-json','./...'])
             self.assertFalse(Path(go).exists())
+            self.assertEqual(list(source.iterdir()), [])
+            with patch.object(tarfile.TarFile, 'extract', side_effect=OSError(errno.ENOSPC, 'private')):
+                with self.assertRaisesRegex(a.gate.InvalidEvidence, r'^isolated scan failed: offline-go \(ENOSPC\)$'):
+                    with a.scan_step('offline-go'), offline():
+                        self.fail('continued after failed extraction')
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(set(self.root.iterdir()), {source.parent})
             scanner.write_bytes(b'changed')
             with self.assertRaises(ValueError), offline():
                 pass
+            self.assertEqual(set(self.root.iterdir()), {source.parent})
+
+    def test_isolated_scan_never_prints_untrusted_errors_or_loses_gate_failure(self):
+        for step, exc, code in (
+            ('scanner-batch', KeyError('private'), 'invalid-input'),
+            ('candidate-oci', ValueError('private'), 'invalid-input'),
+            ('trivy', RuntimeError('private'), 'error'),
+            ('offline-go', PermissionError(errno.EACCES, 'private', '/secret'), 'EACCES'),
+        ):
+            with self.subTest(step=step), self.assertRaises(a.gate.InvalidEvidence) as result:
+                with a.scan_step(step):
+                    raise exc
+            self.assertEqual(str(result.exception), f'isolated scan failed: {step} ({code})')
+        with self.assertRaisesRegex(a.gate.InvalidEvidence, '^scanner checkout mismatch$'):
+            with a.scan_step('offline-go'):
+                a.require(False, 'scanner checkout mismatch')
 
 
 if __name__=='__main__':
