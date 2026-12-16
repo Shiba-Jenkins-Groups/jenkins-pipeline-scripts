@@ -173,3 +173,20 @@ engine; reconciliation needs separately scoped repair. Automatic rollback and
 empty-database bootstrap are forbidden. There are 3 focused offline data/owner
 contract tests and 7 mocked normal/rebuild control-flow checks, with no product
 DB, model execution or live deployment in those checks.
+
+## App 1.1.61 partial finalization, coordinator 309
+
+The only continuation is coordinator 310 with the original develop commit and
+the approved source receipt. It verifies the signed promotion, retains the
+failed finalization and exclusively claims the incident. It accepts only the
+successful prod 271 from coordinator 309. The deployment owner remains gated
+on the original build lifetime. Fresh scan evidence is reused byte for byte.
+Expired scans may be replaced once on the original digest, under unchanged
+policy. An expired product build stops the continuation.
+
+The original binary must already match in Nexus. The release tag must be
+absent and the branches unchanged. The coordinator may create and verify the
+missing annotated tag, archive signed evidence in Nexus and dispatch one
+owner deployment. The delivery receipt must report a verified new archive.
+Keep the original failure, incident plan, incident result, automatic archive
+receipt and owner result together. A partial write requires separate review.

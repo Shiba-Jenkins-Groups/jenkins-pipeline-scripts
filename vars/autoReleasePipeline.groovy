@@ -124,6 +124,11 @@ def call(Map config = [:]) {
     }
 
     def isolated = config.builderLabel == 'shiba-app-release-coordinator'
+    boolean incident309 = !normalRelease && !deploymentRecovery && requestedCommit == 'b3786a47f6157ce0f6f8a734e89e20ba18e9bbc5'
+    if ((incident309 || env.BUILD_NUMBER == '310') && !(incident309 && isolated && env.BUILD_NUMBER == '310' &&
+        requestedBuild in ['456', '457'] && authorizedUser == 'claude-code-use')) {
+        error('Only the reviewed #309 continuation may reuse #271')
+    }
     if (isolated && config.harborApiUrl != 'http://host.docker.internal:9290') {
         error('Unexpected isolated Harbor endpoint')
     }
@@ -266,7 +271,7 @@ python3 control/release-recovery.py handoff --root recovery --source recovery-so
                 return
             }
 
-            def verifyPhase = phaseVerifier(config, root, control, prepareOnly, fetchCandidate)
+            def verifyPhase = phaseVerifier(config, root, control, prepareOnly, fetchCandidate, incident309)
 
             if (rebuilding) {
                 stage('Load Successful Published PROD Provenance') {
@@ -407,7 +412,13 @@ python3 control/release-promotion.py ''' + promotionCommand + ''' --source devel
             }
             def promotion = parseReleaseJson(readFile('promotion.json'))
             Integer formalProdBuild
-            if (resumePrepared) {
+            if (incident309) {
+                if (promotion.payload.merge_commit != '1f6a4121d23d26f4600da70c9c76cc346c2ad088') {
+                    error('Original promotion changed')
+                }
+                stageIncident309()
+                formalProdBuild = 271
+            } else if (resumePrepared) {
                 formalProdBuild = parseReleaseJson(readFile('resumed-candidate.json')).prod_build as Integer
             } else {
                 stage('Run PROD CI/CD') {
@@ -439,33 +450,9 @@ python3 control/release-promotion.py ''' + promotionCommand + ''' --source devel
                 }
                 return
             }
-            stage('Finalize Revalidated PROD Candidate') {
-              try {
-                withCredentials([
-                    usernamePassword(credentialsId: config.scmCredentials, usernameVariable: 'RELEASE_GIT_USER', passwordVariable: 'RELEASE_GIT_PASSWORD'),
-                    usernamePassword(credentialsId: config.finalizationWriterCredentials, usernameVariable: 'GITHUB_CREDENTIALS_USR', passwordVariable: 'GITHUB_CREDENTIALS_PSW'),
-                    usernamePassword(credentialsId: config.nexusCredentials, usernameVariable: 'NEXUS_CRED_USR', passwordVariable: 'NEXUS_CRED_PSW'),
-                    file(credentialsId: config.approvalKeyCredentials, variable: 'APPROVAL_KEY_FILE'),
-                    file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
-                    withEnv(["FINALIZATION_STATE=${config.finalizationStateDirectory}", "NEXUS_BASE_URL=${config.nexusBaseUrl}",
-                             "GIT_ASKPASS=${control}/release-askpass.sh", 'GIT_TERMINAL_PROMPT=0']) {
-                        sh '''#!/usr/bin/env bash
-set -euo pipefail
-chmod 700 "$GIT_ASKPASS"
-approval=()
-if [[ -f prod/approval.json ]]; then approval=(--approval prod/approval.json); fi
-python3 control/release-finalization.py --source prod/source --state-directory "$FINALIZATION_STATE" \
-    --evidence prod/evidence/evidence.json --policy control/policy.json \
-    --approval-key-file "$APPROVAL_KEY_FILE" --receipt-key-file "$RECEIPT_KEY_FILE" \
-    "${approval[@]}" --output finalization.json
-'''
-                    }
-                }
-              } finally {
-                archiveArtifacts artifacts: 'finalization.json,prod/source/.pipeline/release-manifest.env', allowEmptyArchive: true
-              }
-            }
+            finalizeRelease(config, control, incident309)
             stage('Archive Nexus Product Delivery Evidence') {
+                boolean archived = false
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE', catchInterruptions: false,
                     message: 'Nexus evidence archive incomplete; use archive-only backfill with the original signed receipts') {
                     writeFile file: 'control/release-nexus-evidence.py',
@@ -481,6 +468,11 @@ python3 control/release-finalization.py --source prod/source --state-directory "
                         }
                     }
                     archiveArtifacts artifacts: 'nexus-delivery-evidence.json', allowEmptyArchive: false
+                    archived = true
+                }
+                if (incident309) {
+                    if (!archived) { error('Incident must have an automatic Nexus archive') }
+                    checkIncidentArchive309()
                 }
             }
             stage('Authorize Deployment Handoff') {
@@ -504,7 +496,7 @@ python3 control/release-promotion.py handoff --promotion promotion.json --finali
                     deployed = build(job: config.deploymentJob, wait: true, propagate: false,
                         parameters: [text(name: 'SIGNED_RELEASE_REQUEST', value: readFile('deployment-request.json'))])
                     if (deployed.result != 'SUCCESS') { error('PROD runtime deployment failed; inspect its receipt') }
-                    currentBuild.description = "prod ${promotion.payload.merge_commit.take(12)}; deploy #${deployed.number}"
+                    currentBuild.description = (incident309 ? 'Incident #309 / original prod #271; ' : '') + "prod ${promotion.payload.merge_commit.take(12)}; deploy #${deployed.number}"
                 }
             } finally {
                 if (normalRelease && deployed != null) {
@@ -661,7 +653,7 @@ private def loadTrustedControls(Map config, product, isolated, bindingRepair, co
     }
 }
 
-private Closure phaseVerifier(Map config, root, control, prepareOnly, Closure fetchCandidate) {
+private Closure phaseVerifier(Map config, root, control, prepareOnly, Closure fetchCandidate, boolean incident309) {
     return { String branch, Integer number, String expectedCommit ->
         def phase = "${root}/${branch}"
         withEnv(["RELEASE_PHASE=${phase}", "RELEASE_CONTROL=${control}",
@@ -696,13 +688,16 @@ private Closure phaseVerifier(Map config, root, control, prepareOnly, Closure fe
             }
             if (branch == 'prod') {
                 stage("${branch}: All Severity Scans") {
+                    boolean reuse = incident309 && reuseIncident309(config)
                     fetchCandidate('prod/identity.json')
                     try {
-                      withCredentials([usernamePassword(credentialsId: config.harborCredentials,
+                      if (!reuse) {
+                        withCredentials([usernamePassword(credentialsId: config.harborCredentials,
                         usernameVariable: 'HARBOR_USER', passwordVariable: 'HARBOR_PASS')]) {
                         sh '''python3 -IB "$RELEASE_CONTROL/release-evidence.py" scan \
                                     --identity "$RELEASE_PHASE/identity.json" --source "$RELEASE_PHASE/source" \
                                     --output "$RELEASE_PHASE/evidence" --harbor-url "$RELEASE_HARBOR_URL"'''
+                        }
                       }
                     } finally {
                         archiveArtifacts artifacts: "${branch}/identity.json,${branch}/evidence/*.json,${branch}/evidence/*.jsonl,${branch}/evidence/.pipeline/candidate*,${branch}/evidence/.pipeline/candidate-stages/*,${branch}/evidence/reports/junit/*", allowEmptyArchive: true
@@ -718,6 +713,7 @@ private Closure phaseVerifier(Map config, root, control, prepareOnly, Closure fe
                 if (branch == 'develop') {
                     if (review.decision != 'PASS') { error('Lean develop SUCCESS gate blocked') }
                 } else if (review.decision == 'NEEDS_APPROVAL') {
+                    if (incident309) { error('Incident requires an unmodified passing gate') }
                     if (prepareOnly) { error('Candidate preparation requires a passing gate without a new vulnerability exception') }
                     sh '''rm -rf "$RELEASE_PHASE/approval-request-evidence"
 cp -R "$RELEASE_PHASE/evidence" "$RELEASE_PHASE/approval-request-evidence"
@@ -781,5 +777,128 @@ python3 "$RELEASE_CONTROL/release-promotion.py" review \
             }
         }
         return parseReleaseJson(readFile("${phase}/identity.json"))
+    }
+}
+
+private def finalizeRelease(Map config, control, boolean incident309) {
+    stage('Finalize Revalidated PROD Candidate') {
+      try {
+        withCredentials([
+            usernamePassword(credentialsId: config.scmCredentials, usernameVariable: 'RELEASE_GIT_USER', passwordVariable: 'RELEASE_GIT_PASSWORD'),
+            usernamePassword(credentialsId: config.finalizationWriterCredentials, usernameVariable: 'GITHUB_CREDENTIALS_USR', passwordVariable: 'GITHUB_CREDENTIALS_PSW'),
+            usernamePassword(credentialsId: config.nexusCredentials, usernameVariable: 'NEXUS_CRED_USR', passwordVariable: 'NEXUS_CRED_PSW'),
+            file(credentialsId: config.approvalKeyCredentials, variable: 'APPROVAL_KEY_FILE'),
+            file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
+            withEnv(["FINALIZATION_STATE=${config.finalizationStateDirectory}", "NEXUS_BASE_URL=${config.nexusBaseUrl}",
+                     "GIT_ASKPASS=${control}/release-askpass.sh", 'GIT_TERMINAL_PROMPT=0']) {
+                if (incident309) {
+                    sh '''#!/usr/bin/env bash
+set -euo pipefail
+chmod 700 "$GIT_ASKPASS"
+python3 -IB control/release-incident-309.py finalize
+'''
+                } else {
+                sh '''#!/usr/bin/env bash
+set -euo pipefail
+chmod 700 "$GIT_ASKPASS"
+approval=()
+if [[ -f prod/approval.json ]]; then approval=(--approval prod/approval.json); fi
+python3 control/release-finalization.py --source prod/source --state-directory "$FINALIZATION_STATE" \
+    --evidence prod/evidence/evidence.json --policy control/policy.json \
+    --approval-key-file "$APPROVAL_KEY_FILE" --receipt-key-file "$RECEIPT_KEY_FILE" \
+    "${approval[@]}" --output finalization.json
+'''
+                }
+            }
+        }
+      } finally {
+        archiveArtifacts artifacts: 'incident-309-result.json,finalization.json,prod/source/.pipeline/release-manifest.env', allowEmptyArchive: true
+      }
+    }
+}
+
+// The trusted library can read only these files from the immediately preceding
+// failed coordinator. No user-supplied run identifier, file name or URL.
+@NonCPS
+private static Map incident309Archive(org.jenkinsci.plugins.workflow.support.steps.build.RunWrapper wrapper) {
+    def active = wrapper.rawBuild
+    def job = active.parent
+    def failed = job.getBuildByNumber(309)
+    if (job.fullName != 'shiba-release-automation/shiba-go-ditch-api-project-auto-release' ||
+        active.number != 310 || !active.isBuilding() || !job.lastBuild.is(active) ||
+        failed == null || failed.isBuilding() || failed.queueId != 2707L || failed.result.toString() != 'FAILURE') {
+        throw new IllegalStateException('Unexpected incident ancestry')
+    }
+    def prod = jenkins.model.Jenkins.get().getItemByFullName('shiba-go-ditch-api-project/prod').getBuildByNumber(271)
+    def cause = prod?.getCause(hudson.model.Cause.UpstreamCause)
+    if (prod == null || prod.isBuilding() || prod.queueId != 2710L || prod.result.toString() != 'SUCCESS' ||
+        prod.causes.size() != 1 || cause?.upstreamProject != job.fullName || cause?.upstreamBuild != 309) {
+        throw new IllegalStateException('Unexpected PROD run or cause')
+    }
+    def root = failed.artifactManager.root()
+    for (String name in ['deployment-request.json', 'prepared-candidate.json', 'nexus-delivery-evidence.json',
+                        'prod/source/.pipeline/release-manifest.env']) {
+        if (root.child(name).exists()) {
+            throw new IllegalStateException('Unexpected downstream receipt')
+        }
+    }
+    Map result = [:]
+    int total = 0
+    for (String name in ['control/policy.json',
+                       'finalization.json',
+                       'prod/evidence/evidence.json',
+                       'prod/evidence/govulncheck-native.json',
+                       'prod/evidence/govulncheck-stream.jsonl',
+                       'prod/evidence/govulncheck.json',
+                       'prod/evidence/harbor-native.json',
+                       'prod/evidence/harbor.json',
+                       'prod/evidence/package-graphs.json',
+                       'prod/evidence/trivy-native.json',
+                       'prod/evidence/trivy.json',
+                       'prod/identity.json',
+                       'promotion.json']) {
+        def file = root.child(name)
+        if (!file.isFile() || file.length() < 1 || file.length() > 1048576L) {
+            throw new IllegalStateException('Unexpected archive size')
+        }
+        byte[] data = file.open().withCloseable { input -> input.readNBytes(1048577) }
+        total += data.length
+        if (data.length != file.length() || total > 2097152) {
+            throw new IllegalStateException('Incomplete or oversized archive')
+        }
+        result[name] = java.util.Base64.getEncoder().encodeToString(data)
+    }
+    return result
+}
+
+private def stageIncident309() {
+    stage('Recover #309 Signed Receipts and Original Scan Records') {
+        writeFile file: 'control/release-incident-309.py', text: libraryResource('scripts/common/release-incident-309.py')
+        writeFile file: 'control/release-nexus-evidence.py', text: libraryResource('scripts/common/release-nexus-evidence.py')
+        incident309Archive(currentBuild).each { name, data ->
+            writeFile file: "incident-309/original/$name", text: data, encoding: 'Base64'
+        }
+    }
+}
+
+private boolean reuseIncident309(Map config) {
+    def mode
+    withCredentials([file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
+        withEnv(["FINALIZATION_STATE=$config.finalizationStateDirectory"]) {
+            mode = sh(returnStdout: true, script: 'python3 -IB control/release-incident-309.py prepare').trim()
+        }
+    }
+    archiveArtifacts artifacts: 'incident-309-plan.json', allowEmptyArchive: false
+    if (!(mode in ['reuse', 'refresh'])) { error('Missing incident evidence disposition') }
+    return mode == 'reuse'
+}
+
+private def checkIncidentArchive309() {
+    def receipt = parseReleaseJson(readFile('nexus-delivery-evidence.json')).payload
+    if (receipt.status != 'VERIFIED' || receipt.disposition != 'published' || receipt.prod_build != 271 ||
+        receipt.version != '1.1.61' || receipt.commit != '1f6a4121d23d26f4600da70c9c76cc346c2ad088' ||
+        receipt.binary_sha256 != '4e92a53d8a587cb23d9865e8088f8a5910c10aced7fc60a7bd03ba9d44c8de8b' ||
+        receipt.image_digest != 'sha256:66e15fa7825d76b024bdad7162f56a9fe3eeb31ea89b866ab785ba8d75f007c1') {
+        error('Original product delivery was not archived and verified')
     }
 }
