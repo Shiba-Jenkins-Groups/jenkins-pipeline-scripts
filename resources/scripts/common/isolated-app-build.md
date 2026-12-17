@@ -6,7 +6,7 @@
 - [編譯器](isolated-app-build.py) 從限定輸入重建同一 Git 物件，在離線模式還原 SDK、執行 coverage、完整 Fast Contract、Owner 產物檢查與打包。保留受控候選、JUnit 和取件證據。任何階段失敗即停止，不能在此入口自行豁免、建立標籤或發布。
 - 專屬 `shiba-app-prod-transfer` 只接收本次摘要、候選清單與 14 檔的受限封存。受管端在收到 `request.json` 後執行 managed-compose-config 的 `tools/isolated-builder/app_submit.exchange`。僅在獨立授權且 Registry 全部讀回通過後交付原格式 `image-ref.txt`。受管端契約見該目錄的 `app-candidate.md`。兩個節點必須按本次 queue、build 及 run 建立，完成或失敗皆由供應者回收。
 - [協調器](release-evidence.py) 以本次 queue、受信 Library 與 App source pack 核對來源。舊流程的 Docker Build 改由 Independent BuildKit 產出封存。Runtime Image Verification 需核對獨立 VM 的非 root、空白資料庫、心跳、正常結束及清理回執，並確認 Registry 讀回相同的 manifest。只有既有專用協調器啟用 [隔離驗證規則](release-gate.py)。原本的三項正式掃描仍為必要條件。
-- 本次改善限 LOCAL，正式接入仍需分別登錄分支 Library、Jenkinsfile 和受管工具，並核對實際派工。禁止把模擬回執列為共用環境切換依據。
+- 正式接入需逐一登錄分支 Library、Jenkinsfile 和受管工具。來源驗證只證明 develop 派工。正式候選效能和推送結果須由下一次獲授權的正常發布回執核對。
 
 ## 各階段的執行邊界
 

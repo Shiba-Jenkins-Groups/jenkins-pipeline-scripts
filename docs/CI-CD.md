@@ -140,7 +140,7 @@ Shiba App 以 `nexus-delivery-evidence.json` 中 `payload.status=VERIFIED` 且 `
 - App 來源與候選使用 `vars/restrictedAppDevelop.groovy`、`vars/isolatedAppCandidate.groovy`。
 - 跨產品使用 `vars/restrictedProductPipeline.groovy`、`src/shiba/source/ProductDispatch.groovy` 和 `src/shiba/source/ProductInbox.groovy`。
 
-- `vars/ciPipeline.groovy` 的 App 候選分支須在一般流程之前返回。
+- `vars/ciPipeline.groovy` 在此 App 版本只保留隔離候選入口。既有跨產品工作依各自的固定版本和受管入口執行。
 - branch policy：`resources/scripts/common/branch-policy.sh`
 - candidate evidence：`resources/scripts/common/release-candidate.py`
 - trusted evidence collection：`resources/scripts/common/release-evidence.py`

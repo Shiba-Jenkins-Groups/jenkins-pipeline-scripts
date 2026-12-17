@@ -24,7 +24,7 @@ def simulate = { boolean enabled, Map options = [:] ->
     ['agent', 'options'].each { name -> binding.setVariable(name, { Closure body -> }) }
     binding.setVariable('echo', { Object text -> })
     binding.setVariable('error', { String reason -> throw new IllegalStateException(reason) })
-    binding.setVariable('checkout', { Object value -> [GIT_BRANCH: "origin/${branch}", GIT_COMMIT: 'b' * 40] })
+    binding.setVariable('checkout', { Object value -> calls << 'checkout'; [GIT_BRANCH: "origin/${branch}", GIT_COMMIT: 'b' * 40] })
     binding.setVariable('libraryResource', { String path -> 'offline resource' })
     binding.setVariable('writeFile', { Map value -> })
     binding.setVariable('archiveArtifacts', { Map value -> calls << 'archive:' + value.artifacts })
@@ -68,63 +68,20 @@ def simulate = { boolean enabled, Map options = [:] ->
     }
     [calls: calls, failed: failed, failureReason: failureReason, environment: environment, result: current.currentResult]
 }
-def original = simulate(false)
-assert !original.failed
-assert original.calls.any { it == 'bash .pipeline/scripts/common/release-finalize.sh' }
-assert original.calls.contains('junit')
-def candidate = simulate(true)
-assert !candidate.failed
-assert !candidate.calls.any { it == 'bash .pipeline/scripts/common/release-finalize.sh' }
-assert !candidate.calls.contains('junit') // Raw reports archived; no post-stage misattribution.
-assert candidate.environment.DO_ARCHIVE_ARTIFACT_PUBLISH == 'false'
-assert candidate.environment.DO_ARCHIVE_GIT_TAG == 'false'
-assert candidate.calls.any { it.contains('release-candidate.py manifest') }
-def capacity = simulate(true, [ciBuilder: true])
-assert !capacity.failed
-assert capacity.calls.any { it.contains('ci-capacity.py --builder') }
-assert capacity.calls.any { it.contains('ci-builder-ensure.sh') }
-assert capacity.calls.any { it == 'credential-file:k3s-kubeconfig:KUBECONFIG' }
-assert capacity.calls.indexOf(capacity.calls.find { it.contains('ci-capacity.py --builder') }) <
-       capacity.calls.indexOf(capacity.calls.find { it.contains('/go-build.sh') })
-assert capacity.environment.CI_BUILDX_BUILDER == 'shiba-app-ci'
-assert candidate.environment.CI_BUILDX_BUILDER == null
-def lean = simulate(true, [branch: 'develop', lean: true, ciBuilder: true])
-assert !lean.failed
-assert !lean.calls.any { it.contains('ci-capacity.py --builder') }
-assert !lean.calls.any { it.contains('release-candidate.py') }
-assert !lean.calls.any { it.contains('dependency-check.sh') }
-assert !lean.calls.any { it == 'bash .pipeline/scripts/cd.sh docker-build' }
-assert !lean.calls.any { it == 'bash .pipeline/scripts/cd.sh deploy' }
-assert lean.calls.any { it.contains('/go-build.sh') }
-assert lean.calls.any { it.contains('/go-test.sh') }
-assert lean.environment.DO_ARTIFACT_PUBLISH == 'false'
-assert lean.environment.DO_K3S_VERIFY == 'false'
-candidate = simulate(true, [testResult: 10])
-assert !candidate.failed && candidate.result == 'UNSTABLE'
-assert candidate.calls.contains('bash .pipeline/scripts/cd.sh harbor-push')
-assert candidate.calls.contains('bash .pipeline/scripts/cd.sh deploy') // ephemeral k3d, not runtime
-for (options in [[testResult: 2], [buildFailure: true], [profile: 'ci-only']]) {
-    def result = simulate(true, options)
-    assert result.failed
-    assert !result.calls.any { it == 'bash .pipeline/scripts/common/release-finalize.sh' }
+// On this pin every former shared-engine call must be rejected before
+// checkout, stage execution, a credential lookup, or a downstream action.
+// Exercise the isolated positive route in isolated-app-ci.test.groovy.
+def attempts = [
+    [false,[:]], [true,[:]], [true,[ciBuilder:true]],
+    [true,[branch:'develop', lean:true, ciBuilder:true]],
+    [true,[testResult:10]],[true,[testResult:2]],[true,[buildFailure:true]],
+    [true,[profile:'ci-only']], [true,[compose:true]], [true,[compose:true,ciBuilder:true]],
+    [false,[compose:true,job:'shiba-go-ditch-recognition-project/prod']],
+    [true,[compose:true,job:'unrelated/prod']]
+]
+for (attempt in attempts) {
+    def result = simulate(attempt[0], attempt[1])
+    assert result.failed && result.failureReason=='No admitted candidate route for this job and branch'
+    assert result.calls.isEmpty()
 }
-println 'PASS: 8 offline candidate/lean-develop/legacy CI flow cases (not Jenkins CPS integration)'
-
-def compose = simulate(true, [compose: true])
-assert !compose.failed
-assert compose.calls.contains('python3 .pipeline/scripts/common/runtime-image-verify.py')
-assert !compose.calls.any { it.contains('cd.sh deploy') || it.contains('smoke-test.sh') || it.contains("--stage 'Dependency Scan'") || it.contains("--stage 'Image Scan'") || it.contains("--stage 'Harbor Vulnerability Report'") }
-assert compose.environment.RELEASE_CANDIDATE_MODE == 'controlled-compose-v2'
-assert compose.environment.DO_K3S_VERIFY == 'false'
-def composeCapacity = simulate(true, [compose: true, ciBuilder: true])
-assert !composeCapacity.failed
-assert composeCapacity.calls.any { it.contains('--capacity-profile compose') && it.contains('docker-capacity.py') }
-assert !composeCapacity.calls.any { it == 'credential-file:k3s-kubeconfig:KUBECONFIG' }
-def recognition = simulate(false, [compose: true, job: 'shiba-go-ditch-recognition-project/prod'])
-assert !recognition.failed
-assert recognition.calls.contains('python3 .pipeline/scripts/common/runtime-image-verify.py')
-assert recognition.calls.contains('bash .pipeline/scripts/common/release-finalize.sh')
-assert recognition.calls.any { it.contains('cd.sh image-scan') }
-assert !recognition.calls.any { it.contains('cd.sh deploy') || it.contains('input') }
-assert simulate(true, [compose: true, job: 'unrelated/prod']).failed
-println 'PASS: Compose App/Recognition flows and cross-product denial'
+println 'PASS: 12 retired shared-engine configurations refused without dispatch'

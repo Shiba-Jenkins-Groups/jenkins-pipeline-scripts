@@ -6,31 +6,19 @@ Jenkins Shared Library，統一管理所有專案的 CI/CD 流程。
 
 ---
 
-## 使用方式
+## 選用已登錄的入口
 
-在專案根目錄的 `Jenkinsfile` 加入以下內容即可：
+| 用途 | 可用範圍 |
+| --- | --- |
+| 新產品 | [離線建立與檢查](starter/README.md)。審查後才向維運申請登錄。 |
+| App 來源 | `restrictedAppDevelop()`，僅限核准的 develop。 |
+| App 候選 | [受限編譯、測試與映像交接](resources/scripts/common/isolated-app-build.md)。此版本的 `ciPipeline` 僅接受已登錄的隔離候選。 |
+| 其他既有產品 | 依[登錄表](docs/CI-CD.md)使用其自己的版本和供應端。此 App 版本不替換其他產品的 Library。 |
 
-```groovy
-@Library('jenkins-pipeline@main') _
+每個工作使用核准的完整提交。維運核對 Jenkinsfile 摘要與實際綁定後再切換，保留前版交接證據。協調器、部署與回退各自登錄。更新分支或新增範本不會自動開通工作。
 
-ciPipeline(
-    githubCredentials: 'github-credentials',
-    harborCredentials: 'harbor-robot-<project>',
-    // 選用：同一 commit 產生額外的無狀態服務 image
-    additionalImages: [[name: 'worker', dockerfile: 'Dockerfile-worker']],
-    // 選用：保存未套 .trivyignore 的 HIGH/CRITICAL raw JSON；gate 仍看 filtered JUnit
-    trivyRawReportEnabled: true,
-    // 選用：預設為 Agent 可達的 http://host.docker.internal:9290
-    harborApiUrl: 'https://harbor.example.com'
-)
-```
-
-> 版本策略：`@main` 單一真相，各專案永遠追蹤最新 main（升級＝commit 到 main，無需改 Jenkinsfile）。
-
-Go 多服務專案可在 `go-pipeline.env` 宣告
-`GO_ADDITIONAL_BINARIES=worker=./cmd/worker`，並以同名 `additionalImages` 封裝第二顆 image。
-
----
+<details>
+<summary>舊版程式參考，僅供查閱已封存的版本</summary>
 
 ## 目錄結構
 
@@ -207,25 +195,6 @@ App 受控發布在成品 finalization 成功後、簽發 owner 交付前，追�
 
 ---
 
-## 版本管理
+</details>
 
-**策略：`@main` 單一真相**（1-developer 環境）。各專案永遠引用 `@main`，升級＝commit 到 main。
-
-```bash
-# 1. 更新 CHANGELOG.md（變更歷史的單一真相）
-# 2. commit 到 main → 所有專案下次 build 自動取得最新版
-# 3. （選用）打 audit tag，僅供歷史查閱，不用於引用
-git tag vX.Y.Z -m "vX.Y.Z - 說明" && git push origin main --tags
-```
-
-- 各專案 Jenkinsfile 引用 `@Library('jenkins-pipeline@main') _`，**無需**手動更新版本號。
-- 變更歷史見 [`CHANGELOG.md`](./CHANGELOG.md)（本 README 不再重列版本表，避免多處漂移）。
-- 應用程式（各專案）版本號由 `common/version.sh` 統一解析（`VERSION` 檔 > 語言原生 > CHANGELOG > git）。
-
----
-
-## 相關專案
-
-| 專案 | 說明 |
-|------|------|
-| [claude-project](https://github.com/ShibaDev2026/claude-project) | Spring Boot 後端，引用本 Library 的 CI/CD 範例 |
+歷史版本記錄見 [CHANGELOG.md](CHANGELOG.md)。
