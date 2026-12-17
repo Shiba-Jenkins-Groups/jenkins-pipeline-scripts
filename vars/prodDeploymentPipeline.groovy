@@ -41,6 +41,16 @@ def call(Map config = [:]) {
           !(causes[0]._class in ['hudson.model.Cause$UpstreamCause', 'org.jenkinsci.plugins.workflow.support.steps.build.BuildUpstreamCause']))) {
         error('Published #271 requires #311, owner #136 and isolated pull credentials')
     }
+    def retry136 = parseReleaseJson(params.SIGNED_RELEASE_REQUEST)?.payload?.containsKey('retry_136')
+    if (retry136 && (original271 || requestKind != 'deployment' || env.BUILD_NUMBER != '137' ||
+          causes[0].upstreamBuild?.toString() != '312' || config.imagePreload != true ||
+          config.harborPullCredentials != 'shiba-app-release-harbor-pull' ||
+          !(causes[0]._class in ['hudson.model.Cause$UpstreamCause', 'org.jenkinsci.plugins.workflow.support.steps.build.BuildUpstreamCause']))) {
+        error('Owner recovery requires #312, owner #137 and existing pull credentials')
+    }
+    if ((env.BUILD_NUMBER == '137' || causes[0].upstreamBuild?.toString() == '312') && !retry136) {
+        error('Missing signed retry of #136')
+    }
     def bindingRepair = requestKind == 'app-binding-repair'
     def committedKind = 'app-binding-105-committed-continuation/v1'
     def committed105 = requestKind in [committedKind, committedKind + '/observe']
@@ -77,7 +87,11 @@ def call(Map config = [:]) {
                             writeFile file: 'binding-105-history.json', text: history105
                             writeFile file: 'control/binding-105-approvers.json', text: JsonOutput.toJson([config.binding105Approver])
                         }
-                        if (original271) {
+                        if (retry136) {
+                            writeFile file: 'control/release-retry-136.py',
+                                text: libraryResource('scripts/common/release-retry-136.py')
+                        }
+                        if (original271 || retry136) {
                             writeFile file: 'control/release-preclaim-135.py',
                                 text: libraryResource('scripts/common/release-preclaim-135.py')
                         }
@@ -159,7 +173,7 @@ def call(Map config = [:]) {
                         }
                     }
                     def preload = config.imagePreload == true && identity.schema_version == 2 &&
-                        identity.kind == 'deployment' && !identity.containsKey('recovery') && !identity.containsKey('mode')
+                        identity.kind == 'deployment' && (!identity.containsKey('recovery') || retry136) && !identity.containsKey('mode')
                     if (preload) {
                         if (!config.harborPullCredentials?.toString()?.trim() ||
                                 config.harborPullCredentials in [config.scmCredentials, config.receiptKeyCredentials]) {

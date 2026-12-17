@@ -207,6 +207,11 @@ def request_identity(signed, key, now):
         preclaim = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(preclaim)
         preclaim.validate_owner(signed, key, now)
+    if "retry_136" in request:
+        spec = importlib.util.spec_from_file_location("retry136", Path(__file__).with_name("release-retry-136.py"))
+        retry = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(retry)
+        retry.validate_owner(signed, key, now)
     if "recovery" in request:
         failed_recovery_identity(request, key)
     return request
@@ -327,8 +332,9 @@ def image_identity(request):
     require(labels.get("org.opencontainers.image.revision") == request["commit"]
             and labels.get("app.version") == request["version"] and labels.get("app.branch") == "prod"
             and labels.get("app.name") == gate.PRODUCT, "candidate image metadata mismatch")
-    if 'preclaim_135' in request:
-        require(image['Id'] == request['preclaim_135']['payload']['image_id'], 'different published OCI config')
+    for proof in ('preclaim_135', 'retry_136'):
+        if proof in request:
+            require(image['Id'] == request[proof]['payload']['image_id'], 'different published OCI config')
     return image["Id"]
 
 
@@ -462,7 +468,7 @@ def retained_image(previous, runtime, state, key, engine_id):
 def verify_preload(receipt, signed, key, image_id, previous, runtime, state, engine_id):
     proof = control.verify(receipt, key)
     request = request_identity(signed, key, dt.datetime.now(dt.timezone.utc))
-    require(request["schema_version"] == 2 and "recovery" not in request and "mode" not in request
+    require(request["schema_version"] == 2 and ("recovery" not in request or "retry_136" in request) and "mode" not in request
             and proof["schema_version"] == 1 and proof["kind"] == "owner-image-preload"
             and proof["status"] == "SUCCESS" and proof["action"] in ("pulled", "reused")
             and proof["product"] == gate.PRODUCT and proof["target_engine_id"] == engine_id
@@ -477,7 +483,7 @@ def verify_preload(receipt, signed, key, image_id, previous, runtime, state, eng
 
 def execute(signed, key, source, runtime, state, engine_id, now, output, *, preload=None):
     request = request_identity(signed, key, now)
-    if 'preclaim_135' in request:
+    if 'preclaim_135' in request or 'retry_136' in request:
         require(preload is not None, 'published #271 requires a signed image preload')
     require(sys.platform == "darwin", "runtime runner must be on the configured macOS owner host")
     require(runtime.is_absolute() and runtime.resolve() == runtime and runtime.is_dir(), "invalid fixed runtime root")

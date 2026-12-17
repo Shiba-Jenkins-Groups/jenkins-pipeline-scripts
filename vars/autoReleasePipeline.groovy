@@ -135,6 +135,12 @@ def call(Map config = [:]) {
           requestedCommit == 'b3786a47f6157ce0f6f8a734e89e20ba18e9bbc5')) {
         error('The pre-claim continuation requires the exact original release and owner')
     }
+    if ((env.BUILD_NUMBER == '312' || recoverCoordinator == '311' || recoverOwner == '136') &&
+        !(isolated && env.BUILD_NUMBER == '312' && deploymentRecovery && recoverCoordinator == '311' &&
+          recoverOwner == '136' && authorizedUser == 'claude-code-use' && requestedBuild == '456' &&
+          requestedCommit == 'b3786a47f6157ce0f6f8a734e89e20ba18e9bbc5')) {
+        error('Only #311 and its failed #136 claim are eligible for #312')
+    }
     if (isolated && config.harborApiUrl != 'http://host.docker.internal:9290') {
         error('Unexpected isolated Harbor endpoint')
     }
@@ -230,8 +236,8 @@ def call(Map config = [:]) {
                 return
             }
 
-            if (deploymentRecovery && recoverOwner == '135') {
-                revalidatePreclaim135(config, control.toString(), fetchCandidate)
+            if (deploymentRecovery && (recoverOwner in ['135','136'])) {
+                revalidatePublished271(config, control.toString(), fetchCandidate, recoverOwner == '136')
                 return
             }
             if (deploymentRecovery) {
@@ -916,7 +922,7 @@ private def checkIncidentArchive309() {
 // This check is limited to the published #271 which failed before #135 could claim it.
 // Pull originals from the owning Jenkins artifact managers, never an operator-supplied URL.
 @NonCPS
-private static Map published135(org.jenkinsci.plugins.workflow.support.steps.build.RunWrapper wrapper) {
+private static Map published271(org.jenkinsci.plugins.workflow.support.steps.build.RunWrapper wrapper, boolean retry136) {
     def active = wrapper.rawBuild
     def job = active.parent
     def j = jenkins.model.Jenkins.get()
@@ -924,16 +930,21 @@ private static Map published135(org.jenkinsci.plugins.workflow.support.steps.bui
     def owner = j.getItemByFullName("shiba-release-automation/${app}-prod-deploy".toString())
     def prod = j.getItemByFullName(app + '/prod')
     def dev = j.getItemByFullName(app + '/develop')
-    if (job.fullName != "shiba-release-automation/${app}-auto-release" || active.number != 311 ||
-        !active.isBuilding() || !job.lastBuild.is(active) || owner.nextBuildNumber != 136 ||
+    if (job.fullName != "shiba-release-automation/${app}-auto-release" || active.number != (retry136 ? 312 : 311) ||
+        !active.isBuilding() || !job.lastBuild.is(active) || owner.nextBuildNumber != (retry136 ? 137 : 136) ||
         prod.nextBuildNumber != 272 || dev.nextBuildNumber != 457) {
         throw new IllegalStateException('Unexpected incident job coordinates')
     }
     def prior = job.getBuildByNumber(310)
     def failed = owner.getBuildByNumber(135)
-    for (def row in [[job.getBuildByNumber(309),2707L,'FAILURE',0], [prior,2725L,'FAILURE',0],
+    def history = [[job.getBuildByNumber(309),2707L,'FAILURE',0], [prior,2725L,'FAILURE',0],
                      [dev.getBuildByNumber(456),2700L,'SUCCESS',0], [prod.getBuildByNumber(271),2710L,'SUCCESS',309],
-                     [failed,2730L,'FAILURE',310]]) {
+                     [failed,2730L,'FAILURE',310]]
+    if (retry136) {
+        history.add([job.getBuildByNumber(311),2742L,'FAILURE',0])
+        history.add([owner.getBuildByNumber(136),2745L,'FAILURE',311])
+    }
+    for (def row in history) {
         def run = row[0]
         def cause = run?.getCause(hudson.model.Cause.UpstreamCause)
         if (run == null || run.isBuilding() || run.queueId != row[1] || run.result.toString() != row[2] ||
@@ -949,7 +960,7 @@ private static Map published135(org.jenkinsci.plugins.workflow.support.steps.bui
     }
     Map result = [:]
     int total = 0
-    for (String name in ['control/policy.json',
+    def files = ['control/policy.json',
                          'promotion.json',
                          'finalization.json',
                          'deployment-request.json',
@@ -968,8 +979,19 @@ private static Map published135(org.jenkinsci.plugins.workflow.support.steps.bui
                          'prod/evidence/trivy-native.json',
                          'prod/evidence/trivy.json',
                          'owner/request.json',
-                         'owner/identity.json']) {
-        def file = name.startsWith('owner/') ? child.child(name.substring(6)) : root.child(name)
+                         'owner/identity.json']
+    if (retry136) {
+        files.addAll(['retry/control/policy.json', 'retry/deployment-request.json', 'retry/owner-135-revalidation.json', 'retry/owner-135-plan.json', 'retry/prod/evidence/evidence.json', 'retry/nexus-delivery-evidence.json', 'retry/owner/request.json', 'retry/owner/identity.json', 'retry/owner/image-preload.json', 'retry/owner/runtime-receipt.json'])
+    }
+    for (String name in files) {
+        def file
+        if (name.startsWith('retry/owner/')) {
+            file = owner.getBuildByNumber(136).artifactManager.root().child(name.substring('retry/owner/'.length()))
+        } else if (name.startsWith('retry/')) {
+            file = job.getBuildByNumber(311).artifactManager.root().child(name.substring('retry/'.length()))
+        } else {
+            file = name.startsWith('owner/') ? child.child(name.substring(6)) : root.child(name)
+        }
         if (!file.isFile() || file.length() < 1 || file.length() > 1048576L) {
             throw new IllegalStateException('Unexpected historical file')
         }
@@ -983,13 +1005,20 @@ private static Map published135(org.jenkinsci.plugins.workflow.support.steps.bui
     return result
 }
 
-private def revalidatePreclaim135(Map config, String control, Closure fetchCandidate) {
-    stage('Verify published #271 and pre-claim owner failure') {
+private def revalidatePublished271(Map config, String control, Closure fetchCandidate, boolean retry136) {
+    def verifier = retry136 ? 'release-retry-136.py' : 'release-preclaim-135.py'
+    def base = retry136 ? 'owner-136' : 'owner-135'
+    def expectedOwner = retry136 ? 137 : 136
+    stage('Verify published #271 and original owner evidence') {
+        if (retry136) {
+            writeFile file: "control/${verifier}", text: libraryResource("scripts/common/${verifier}")
+        }
         ['release-preclaim-135.py','release-nexus-evidence.py'].each { name ->
             writeFile file: "control/${name}", text: libraryResource("scripts/common/${name}")
         }
-        published135(currentBuild).each { name, content ->
-            writeFile file: "owner-135/original/${name}", text: content, encoding: 'Base64'
+        published271(currentBuild, retry136).each { name, content ->
+            def file = name.startsWith('retry/') ? "owner-136/original/${name.substring(6)}" : "owner-135/original/${name}"
+            writeFile file: file, text: content, encoding: 'Base64'
         }
         sh 'python3 -IB control/scanner-db-manager.py --isolated --output scanner-db-receipt.json'
         withCredentials([usernamePassword(credentialsId: config.jenkinsReadCredentials,
@@ -1011,10 +1040,10 @@ python3 -IB control/release-evidence.py inspect --jenkins-url "$RELEASE_JENKINS_
         sh 'python3 -IB control/release-evidence.py bind-source --identity "$PWD/develop/identity.json" --source "$PWD/develop/source" --output "$PWD/develop/evidence"'
         withCredentials([file(credentialsId: config.receiptKeyCredentials, variable: 'RECEIPT_KEY_FILE')]) {
             withEnv(["FINALIZATION_STATE=${config.finalizationStateDirectory}"]) {
-                sh 'python3 -IB control/release-preclaim-135.py prepare'
+                sh "python3 -IB control/${verifier} prepare"
             }
         }
-        archiveArtifacts artifacts: 'owner-135-plan.json,scanner-db-receipt.json', allowEmptyArchive: false
+        archiveArtifacts artifacts: "${base}-plan.json,scanner-db-receipt.json", allowEmptyArchive: false
     }
     stage('Rescan original #271 digest') {
         fetchCandidate('prod/identity.json')
@@ -1031,17 +1060,16 @@ python3 -IB control/release-evidence.py inspect --jenkins-url "$RELEASE_JENKINS_
                 usernamePassword(credentialsId: config.nexusCredentials, usernameVariable: 'NEXUS_CRED_USR', passwordVariable: 'NEXUS_CRED_PSW')]) {
             withEnv(["FINALIZATION_STATE=${config.finalizationStateDirectory}", "NEXUS_BASE_URL=${config.nexusBaseUrl}",
                      "GIT_ASKPASS=${control}/release-askpass.sh", 'GIT_TERMINAL_PROMPT=0']) {
-                sh '''set -eu
-chmod 700 "$GIT_ASKPASS"
-python3 -IB control/release-preclaim-135.py handoff'''
+                sh 'set -eu\nchmod 700 "$GIT_ASKPASS"'
+                sh "python3 -IB control/${verifier} handoff"
             }
         }
-        archiveArtifacts artifacts: 'owner-135-revalidation.json,deployment-request.json,promotion.json,finalization.json,nexus-delivery-evidence.json', allowEmptyArchive: false
+        archiveArtifacts artifacts: "${base}-revalidation.json,deployment-request.json,promotion.json,finalization.json,nexus-delivery-evidence.json", allowEmptyArchive: false
     }
-    stage('Preload and deploy signed #271 through owner #136') {
+    stage("Preload and deploy signed #271 through owner #${expectedOwner}") {
         def deployed = build(job: config.deploymentJob, wait: true, propagate: false, parameters: [
             text(name: 'SIGNED_RELEASE_REQUEST', value: readFile('deployment-request.json'))])
         currentBuild.description = "1.1.61 prod #271 original digest, owner #${deployed.number}"
-        if (deployed.number != 136 || deployed.result != 'SUCCESS') { error('Owner #136 did not confirm deployment') }
+        if (deployed.number != expectedOwner || deployed.result != 'SUCCESS') { error('Owner did not confirm deployment') }
     }
 }

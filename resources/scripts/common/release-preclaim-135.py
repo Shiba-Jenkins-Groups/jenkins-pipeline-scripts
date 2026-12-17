@@ -99,6 +99,13 @@ def pin(path, expected):
 
 
 def verify_original(key, state, policy, now):
+    require(not os.path.lexists(state.root / CLAIM) and not os.path.lexists(REQUEST)
+            and not os.path.lexists(REVIEW), 'handoff already claimed')
+    return published_material(key, state, policy, now)
+
+
+def published_material(key, state, policy, now):
+    """Verify publication history only. The caller must enforce its own one-shot claim."""
     for name, h in PIN.items():
         pin(ORIG / name, h)
     for name, h in OWNER.items():
@@ -107,8 +114,6 @@ def verify_original(key, state, policy, now):
     require(old['library_revision'] == PREVIOUS and gate.SHA.fullmatch(policy['library_revision'])
             and policy['library_revision'] != PREVIOUS
             and policy == dict(old, library_revision=policy['library_revision']), 'modified publication policy')
-    require(not os.path.lexists(state.root / CLAIM) and not os.path.lexists(REQUEST)
-            and not os.path.lexists(REVIEW), 'handoff already claimed')
     failed = pin(state.path(MERGE), FAILED)
     original = read(ORIG / 'deployment-request.json')
     request = ctl.verify(original, key)

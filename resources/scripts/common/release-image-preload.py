@@ -80,7 +80,7 @@ def preload(signed, key, runtime, state, engine_id, revision, output, user, pass
     request = current()
     require(sys.platform == "darwin" and runtime.is_absolute() and runtime.resolve() == runtime
             and runtime.is_dir(), "preload requires fixed macOS owner")
-    require(request["schema_version"] == 2 and "recovery" not in request and "mode" not in request
+    require(request["schema_version"] == 2 and ("recovery" not in request or "retry_136" in request) and "mode" not in request
             and request["library_revision"] == revision and gate.SHA.fullmatch(revision)
             and request["deployment_script_revision"] == request["commit"], "unauthorized preload route")
     require(engine_id and owner.run(["docker", "info", "--format", "{{.ID}}"]) == engine_id,
@@ -89,12 +89,21 @@ def preload(signed, key, runtime, state, engine_id, revision, output, user, pass
     with os.fdopen(os.open(runtime / "data/locks/prod.lock", os.O_RDWR | os.O_NOFOLLOW), "r+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with state.lock(create_missing=False):
-            require(not state.exists(request["commit"]), "deployment already claimed")
+            if "retry_136" in request:
+                failed = owner.failed_recovery_identity(request, key)
+                require(state.exists(request["commit"]) and failed["target_engine_id"] == engine_id
+                        and gate.canonical(state.read(request["commit"])) ==
+                        gate.canonical(request["recovery"]["failed_receipt"]), "prior claim changed")
+            else:
+                require(not state.exists(request["commit"]), "deployment already claimed")
             require(not output.exists() and not output.is_symlink(), "preload evidence already exists")
             def prior():
                 target = owner.target_container(owner.containers(), runtime)
                 return owner.retained_image(target, runtime, state, key, engine_id)
             old = prior()
+            if "retry_136" in request:
+                require(old["container_id"] == failed["previous_container_id"] and
+                        old["image_id"] == failed["previous_image_id"], "prior runtime changed after #136")
             current()
             action = ensure_image(request, engine_id, user, password)
             candidate = owner.image_identity(request)
