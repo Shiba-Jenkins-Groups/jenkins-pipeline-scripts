@@ -1,3 +1,4 @@
+import shiba.products.ShibaApp
 import com.cloudbees.groovy.cps.NonCPS
 import java.security.MessageDigest
 
@@ -7,7 +8,7 @@ def call(String commit) {
     if (commit != restrictedAppDevelop.developRevision()) { error('SCM revision changed') }
     Map audit = [commit:commit, clean:[], artifacts:[:], scmOwned:false, checked:false]
     pipeline {
-        agent { label 'shiba-app-source-scm' }
+        agent { label "${ShibaApp.SCM}" }
         options {
             timestamps()
             disableConcurrentBuilds()
@@ -47,8 +48,8 @@ def call(String commit) {
             stage('Validate source handoff') {
                 steps { script {
                     if (restrictedAppDevelop.developRevision() != audit.commit ||
-                            audit.clean != ['shiba-app-source-scm','shiba-nexus-download',
-                                            'shiba-app-sast-offline','shiba-app-source-offline']) {
+                            audit.clean != [ShibaApp.SCM,ShibaApp.SUPPLY,
+                                            ShibaApp.SAST,ShibaApp.TEST]) {
                         error('Source run or workspace cleanup mismatch')
                     }
                     verifyArchives(currentBuild.rawBuild, audit.artifacts)
@@ -93,8 +94,8 @@ private void cleanWorkspace(Map audit) {
 private void useWorker(Map audit, String label, Closure body) {
     node(label) {
         if (env.NODE_NAME != label) { error('Wrong source node') }
-        if (label == 'shiba-app-source-offline') {
-            String fixed = '/home/jenkins/agent/workspace/isolated-compile'
+        if (label == ShibaApp.TEST) {
+            String fixed = ShibaApp.SOURCE_WORK
             ws(fixed) {
                 if (env.WORKSPACE != fixed) { error('Compilation workspace occupied') }
                 claim(label)
@@ -126,12 +127,12 @@ private void save(Map audit, String path) {
 }
 
 private void checkoutSource(Map audit) {
-    claim('shiba-app-source-scm')
+    claim(ShibaApp.SCM)
     audit.scmOwned = true
     long started = System.currentTimeMillis()
     def checked = checkout(changelog:true, poll:false, scm:[
         $class:'GitSCM', branches:[[name:'refs/remotes/origin/develop']],
-        userRemoteConfigs:[[url:'http://source-read:8081/ShibaDev2026/shiba-go-ditch-api-project.git',
+        userRemoteConfigs:[[url:ShibaApp.MIRROR,
             refspec:'+refs/heads/develop:refs/remotes/origin/develop']],
         extensions:[[$class:'CloneOption', shallow:false, noTags:true, honorRefspec:true]]
     ])
@@ -181,7 +182,7 @@ private void integrate(Map audit) {
     }
     stage('Nexus dependencies') {
         timeout(time:15, unit:'MINUTES') {
-            useWorker(audit, 'shiba-nexus-download') {
+            useWorker(audit, ShibaApp.SUPPLY) {
                 unstash 'restricted-locks'
                 sh '''
                     set -eu
@@ -201,7 +202,7 @@ PINS
              "SOURCE_TREE=${audit.tree}", "DEPENDENCY_RECEIPT_SHA256=${audit.artifacts['.nexus-deps/receipt.json']}"]) {
         stage('Semgrep SAST') {
             timeout(time:10, unit:'MINUTES') {
-                useWorker(audit, 'shiba-app-sast-offline') {
+                useWorker(audit, ShibaApp.SAST) {
                     restore()
                     sh '/usr/bin/python3 -I -B .pipeline/scripts/common/restricted-app-develop.py semgrep'
                     for (name in ['receipt.json','semgrep.json','semgrep.sarif']) {
@@ -210,7 +211,7 @@ PINS
                 }
             }
         }
-        useWorker(audit, 'shiba-app-source-offline') {
+        useWorker(audit, ShibaApp.TEST) {
             restore()
             loadScripts(['common/error-handler.sh','common/branch-policy.sh','common/version.sh','common/git-tag.sh',
                          'common/nexus-upload.sh','go/go-env.sh','go/go-build.sh','go/go-test.sh','go/go-archive.sh'])

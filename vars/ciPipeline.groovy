@@ -1,7 +1,17 @@
+import shiba.products.ShibaApp
+import shiba.source.ProductRoute
+
 def call(Map config = [:]) {
+    // This pin cannot select a retired generic worker. Other products keep
+    // their own registered dispatch and immutable Library revisions.
+    if (!ProductRoute.candidate(env.JOB_NAME, env.BRANCH_NAME) ||
+            !config.containsKey('isolatedAppCandidate') || config.isolatedAppCandidate != true) {
+        error('No admitted candidate route for this job and branch')
+        return
+    }
     // The isolated candidate must never fall through to the shared engine.
     if (config.containsKey('isolatedAppCandidate') && config.isolatedAppCandidate != false) {
-        if (config.isolatedAppCandidate != true || env.JOB_NAME != 'shiba-go-ditch-api-project/prod' ||
+        if (config.isolatedAppCandidate != true || env.JOB_NAME != ShibaApp.CANDIDATE_JOB ||
                 env.BRANCH_NAME != 'prod' || env.CHANGE_ID || env.CHANGE_BRANCH || env.CHANGE_TARGET ||
                 env.TAG_NAME || config.controlledReleaseCandidate != true || config.nexusDependencies != true ||
                 config.runtimeVerification != 'container' || config.scanAuthority != 'coordinator' ||
@@ -13,7 +23,7 @@ def call(Map config = [:]) {
     }
     def sourceBranch = (env.CHANGE_BRANCH ?: env.BRANCH_NAME ?: env.GIT_BRANCH ?: '').replaceFirst('^origin/', '')
     def leanDevelop = config.developLeanFlow == true && !env.CHANGE_ID?.trim() &&
-        sourceBranch == 'develop' && env.JOB_NAME == 'shiba-go-ditch-api-project/develop'
+        sourceBranch == 'develop' && env.JOB_NAME == ShibaApp.SOURCE_JOB
     if (config.developLeanFlow == true && sourceBranch == 'develop' && !leanDevelop) {
         error('Develop lean flow is App develop branch-only')
     }
@@ -21,7 +31,7 @@ def call(Map config = [:]) {
     // product may opt in. Lean develop emits no release candidate; PROD retains
     // the complete candidate and trusted coordinator finalization contract.
     def candidateMode = config.controlledReleaseCandidate == true && !leanDevelop
-    if (candidateMode && (!(env.JOB_NAME in ['shiba-go-ditch-api-project/develop', 'shiba-go-ditch-api-project/prod']) || env.CHANGE_ID)) {
+    if (candidateMode && (!(env.JOB_NAME in [ShibaApp.SOURCE_JOB, ShibaApp.CANDIDATE_JOB]) || env.CHANGE_ID)) {
         error('Controlled candidate mode is product branch-only')
     }
     if (candidateMode && (config.profile && config.profile != 'full' || config.ciStages || config.cdStages)) {
@@ -30,11 +40,11 @@ def call(Map config = [:]) {
     def composeVerification = config.runtimeVerification == 'container'
     def coordinatorScans = config.scanAuthority == 'coordinator'
     if (coordinatorScans && (!composeVerification || !config.controlledReleaseCandidate ||
-            !(env.JOB_NAME in ['shiba-go-ditch-api-project/develop', 'shiba-go-ditch-api-project/prod']) || env.CHANGE_ID)) {
+            !(env.JOB_NAME in [ShibaApp.SOURCE_JOB, ShibaApp.CANDIDATE_JOB]) || env.CHANGE_ID)) {
         error('Coordinator scans require the App controlled Compose flow')
     }
     if (composeVerification && ((env.CHANGE_ID?.trim() || !(sourceBranch in ['develop', 'prod'])) ||
-            !(env.JOB_NAME in ['shiba-go-ditch-api-project/develop', 'shiba-go-ditch-api-project/prod',
+            !(env.JOB_NAME in [ShibaApp.SOURCE_JOB, ShibaApp.CANDIDATE_JOB,
                              'shiba-go-ditch-recognition-project/prod']))) {
         error('Container verification is restricted to Shiba trusted branches')
     }
@@ -79,7 +89,7 @@ def call(Map config = [:]) {
     // projects and PRs retain the existing build path and cannot request GC.
     def appCapacityBuilder = config.ciCapacityBuilder == true
     if (appCapacityBuilder && (!trustedBranch || !(env.JOB_NAME in [
-            'shiba-go-ditch-api-project/develop', 'shiba-go-ditch-api-project/prod']))) {
+            ShibaApp.SOURCE_JOB, ShibaApp.CANDIDATE_JOB]))) {
         error('Dedicated CI builder is App trusted release branch-only')
     }
 

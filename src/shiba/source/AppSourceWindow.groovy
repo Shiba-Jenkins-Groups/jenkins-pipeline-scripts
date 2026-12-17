@@ -1,5 +1,6 @@
 package shiba.source
 
+import shiba.products.ShibaApp
 import com.cloudbees.groovy.cps.NonCPS
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurperClassic
@@ -25,11 +26,11 @@ import java.security.MessageDigest
 
 /** The controller fetches objects through the Git plugin. It never runs a branch script. */
 class AppMirror extends GitSCMSource {
-    AppMirror() { super('https://github.com/ShibaDev2026/shiba-go-ditch-api-project.git') }
+    AppMirror() { super(ShibaApp.REMOTE) }
 
     @NonCPS String refresh(WorkflowRun run, String revision) {
         setOwner(run.parent.parent)
-        setCredentialsId('github-shiba-app-scm-status')
+        setCredentialsId(ShibaApp.SCM_READER)
         def latest = fetch(new SCMHead('develop'), TaskListener.NULL)
         AppSourceWindow.need(latest?.hash == revision, 'different source at fetch')
         String name = getCacheEntry()
@@ -43,7 +44,7 @@ class AppMirror extends GitSCMSource {
 
 class DailyWorker extends Slave implements EphemeralNode {
     DailyWorker(String name) {
-        super(name, '/home/jenkins/agent', new JNLPLauncher())
+        super(name, ShibaApp.HOME, new JNLPLauncher())
         setMode(Node.Mode.EXCLUSIVE)
         setNumExecutors(1)
         setLabelString('')
@@ -80,10 +81,10 @@ class DownloadDemand extends QueueListener {
 
 /** These objects live in Jenkins extensions only. No Jenkins object crosses a CPS pause. */
 class AppSourceWindow extends QueueTaskDispatcher {
-    static final String PROJECT='shiba-go-ditch-api-project'
-    static final String JOB=PROJECT+'/develop'
-    static final String SUPPLY='shiba-nexus-download'
-    static final List<String> ROLES=['shiba-app-source-scm','shiba-app-sast-offline','shiba-app-source-offline'].asImmutable()
+    static final String PROJECT=ShibaApp.PRODUCT
+    static final String JOB=ShibaApp.SOURCE_JOB
+    static final String SUPPLY=ShibaApp.SUPPLY
+    static final List<String> ROLES=[ShibaApp.SCM,ShibaApp.SAST,ShibaApp.TEST].asImmutable()
     final WorkflowRun run
     final String source, library, cache, id
     final long expiry
@@ -134,9 +135,9 @@ class AppSourceWindow extends QueueTaskDispatcher {
         def lib=run.getAction(LibrariesAction)?.libraries
         need(lib?.size()==1 && lib[0].trusted && lib[0].name=='jenkins-pipeline' && lib[0].version==b.library &&
              run.execution.script.contains("@Library('jenkins-pipeline@"+b.library+"') _"),'wrong library')
-        def src=run.parent.parent.getSCMSource('shiba-go-ditch-api-project-github')
+        def src=run.parent.parent.getSCMSource(ShibaApp.SOURCE_ID)
         need(src?.class?.name=='org.jenkinsci.plugins.github_branch_source.GitHubSCMSource' &&
-            src.repoOwner=='ShibaDev2026' && src.repository==PROJECT && src.apiUri=='https://api.github.com',
+            src.repoOwner==ShibaApp.ORGANIZATION && src.repository==PROJECT && src.apiUri=='https://api.github.com',
             'wrong source')
         def a=run.getActions(SCMRevisionAction)
         need(a.size()==1 && a[0].sourceId==src.id && a[0].revision.head.name=='develop' &&
@@ -144,7 +145,7 @@ class AppSourceWindow extends QueueTaskDispatcher {
     }
 
     @NonCPS static boolean dedicated(Node n) {
-        n && n.mode==Node.Mode.EXCLUSIVE && n.numExecutors==1 && n.remoteFS=='/home/jenkins/agent' &&
+        n && n.mode==Node.Mode.EXCLUSIVE && n.numExecutors==1 && n.remoteFS==ShibaApp.HOME &&
             n.labelString in ['',n.nodeName] && n.launcher.class==JNLPLauncher &&
             Jenkins.get().getNode(n.nodeName)?.is(n)
     }
@@ -198,7 +199,7 @@ class AppSourceWindow extends QueueTaskDispatcher {
 
     @NonCPS static String begin(WorkflowRun run, String commit) {
         def j=Jenkins.get()
-        File dir=new File(j.rootDir,'shiba-app-source')
+        File dir=new File(j.rootDir,ShibaApp.INBOX)
         def b=profile(dir)
         verify(run,commit,b)
         String cache=new AppMirror().refresh(run,commit)

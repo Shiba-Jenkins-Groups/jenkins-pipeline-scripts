@@ -2,7 +2,7 @@
 
 Jenkins Shared Library，統一管理所有專案的 CI/CD 流程。
 
-各專案 Jenkinsfile 只需宣告 Library 名稱與傳入 Credentials，其餘語言偵測、建置、測試、封存、Docker Build 全部自動處理。
+新專案請先讀[共用準則](docs/CI-CD.md)，使用[開案範本](starter/README.md)。既有產品依核准工作、精確 Library 版本和受管供應端派工。下方歷史範例僅供維護既有程式參考，禁止用於新接入或恢復舊節點。
 
 ---
 

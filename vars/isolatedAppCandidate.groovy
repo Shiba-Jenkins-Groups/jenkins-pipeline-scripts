@@ -1,3 +1,6 @@
+import shiba.delivery.CandidateEvidence
+import shiba.products.ShibaApp
+import shiba.source.ProductRoute
 import com.cloudbees.groovy.cps.NonCPS
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurperClassic
@@ -22,14 +25,14 @@ def call() {
 
 @NonCPS
 private Map revision(def run) {
-    String job = 'shiba-go-ditch-api-project/prod'
-    String source = 'shiba-go-ditch-api-project-github'
+    String job = ShibaApp.CANDIDATE_JOB
+    String source = ShibaApp.SOURCE_ID
     def branch = run.parent.getProperty(BranchJobProperty)?.branch
     def actions = run.getActions(SCMRevisionAction).findAll { it.sourceId == source }
     def libs = run.getAction(LibrariesAction)?.libraries
     if (run.parent.fullName != job || !run.isBuilding() || run.number <= 0 || run.queueId <= 0 ||
             run.getCause(ReplayCause) || !run.execution?.sandbox || branch?.sourceId != source ||
-            branch.head.name != 'prod' || actions.size() != 1 || libs?.size() != 1 ||
+            !ProductRoute.candidate(run.parent.fullName, branch.head.name) || actions.size() != 1 || libs?.size() != 1 ||
             !libs[0].trusted || libs[0].name != 'jenkins-pipeline' || !(libs[0].version ==~ /[a-f0-9]{40}/) ||
             !run.execution.script.contains("@Library('jenkins-pipeline@" + libs[0].version + "') _")) {
         throw new IllegalStateException('App branch, queue or trusted Library missing')
@@ -73,22 +76,22 @@ private String compilerStep(Map pin, Map actual, String phase, String prior, Str
 
 private void dispatch(Map actual) {
     Map pin = [:]
-    String worker = '/home/jenkins/agent/workspace/isolated-app-prod'
-    node('shiba-app-prod-offline') {
+    String worker = ShibaApp.COMPILE_WORK
+    node(ShibaApp.COMPILER) {
         ws(worker) {
             String prior = ''
             stage('App source admission') {
-                if (env.NODE_NAME != 'shiba-app-prod-offline' || pwd() != worker) {
+                if (env.NODE_NAME != ShibaApp.COMPILER || pwd() != worker) {
                     error('Expected single-use App compiler')
                 }
                 // Applied by the trusted owner after source scan and Nexus retrieval.
-                pin = checked(readFile('/run/shiba-app-compile/admission.json'), actual)
+                pin = checked(readFile(ShibaApp.ADMISSION + '/admission.json'), actual)
                 sh label:'Verify Git source pack from the isolated supplier',
                    script:"echo '$pin.source_pack_sha256  .pipeline/source.pack' | sha256sum -c -"
             }
             stage('Secret Scan') {
-                sh "echo '$pin.secret_scan_sha256  /run/shiba-app-compile/gitleaks-report.json' | sha256sum -c -"
-                if (readFile('/run/shiba-app-compile/gitleaks-report.json').trim() != '[]') {
+                sh "echo '$pin.secret_scan_sha256  ${ShibaApp.ADMISSION}/gitleaks-report.json' | sha256sum -c -"
+                if (readFile(ShibaApp.ADMISSION + '/gitleaks-report.json').trim() != '[]') {
                     error('Missing clean full history scan')
                 }
             }
@@ -112,17 +115,17 @@ private void dispatch(Map actual) {
                 prior = compilerStep(pin, actual, 'package', prior, 'Package the verified binary for BuildKit')
                 sh "echo '$prior  .pipeline/compilation.json' | sha256sum -c -"
                 writeFile file:'.pipeline/prod-source.json', text:JsonOutput.toJson(pin)
-                sh 'cp /run/shiba-app-compile/gitleaks-report.json gitleaks-report.json'
+                sh "cp ${ShibaApp.ADMISSION}/gitleaks-report.json gitleaks-report.json"
                 archiveArtifacts artifacts: '.pipeline/prod-source.json,gitleaks-report.json,.pipeline/compilation.json,.pipeline/candidate.json,.pipeline/candidate-artifact,.pipeline/candidate-stages/*,reports/junit/go-tests.xml,.nexus-deps/receipt.json',
                                  allowEmptyArchive:false
                 stash name:'app-compile', includes:'.pipeline/context-export/context.tar,.pipeline/context-export/export.json,.pipeline/compilation.json,.pipeline/candidate.json'
             }
         }
     }
-    node('shiba-app-prod-transfer') {
-        String relay = '/home/jenkins/agent/workspace/isolated-app-transfer'
+    node(ShibaApp.TRANSFER) {
+        String relay = ShibaApp.TRANSFER_WORK
         ws(relay) {
-            if (env.NODE_NAME != 'shiba-app-prod-transfer' || pwd() != relay) {
+            if (env.NODE_NAME != ShibaApp.TRANSFER || pwd() != relay) {
                 error('Expected isolated App relay')
             }
             String handoff = ''
@@ -142,18 +145,15 @@ private void dispatch(Map actual) {
                 sh 'mv submit.pending submit.sha256'
                 awaitOwner('reply/image-ref.txt')
                 String image = readFile('reply/image-ref.txt')
-                String prefix = "IMAGE_REF=localhost:9290/shiba-go-ditch-api-project/prod/$pin.version:$actual.build\n" +
-                        "APP_NAME=shiba-go-ditch-api-project\nBRANCH=prod\nAPP_VERSION=$pin.version\n" +
-                        "BUILD_NUMBER=$actual.build\nIMAGE_DIGEST=sha256:"
-                if (!image.startsWith(prefix) || !(image.substring(prefix.length()) ==~ /[a-f0-9]{64}\n/)) {
-                    error('Wrong Harbor readback')
-                }
+                CandidateEvidence.image(image, ShibaApp.REGISTRY, ShibaApp.PRODUCT, 'prod', pin.version, actual)
                 writeFile file:'image-ref.txt', text:image
             }
             stage('Runtime Image Verification') {
                 sh "echo '$handoff  reply/handoff.json' | sha256sum -c -"
-                runtime(readFile('reply/handoff.json'), readFile('reply/submission.json'),
-                        readFile('image-ref.txt'), actual, handoff)
+                String digest = CandidateEvidence.image(readFile('image-ref.txt'), ShibaApp.REGISTRY,
+                        ShibaApp.PRODUCT, 'prod', pin.version, actual)
+                CandidateEvidence.runtime(readFile('reply/handoff.json'), readFile('reply/submission.json'),
+                        digest, actual, handoff, ShibaApp.RUNTIME_USER)
                 archiveArtifacts artifacts:'image-ref.txt,reply/submission.json,reply/handoff.json', allowEmptyArchive:false
             }
         }
@@ -166,23 +166,6 @@ private void checkStage(String raw, String name, Map actual) {
     if (doc.stage != name || doc.complete != true || doc.outcome != 'PASS' || doc.exit_code != 0 ||
             doc.job != actual.job || doc.build != actual.build || doc.commit != actual.commit) {
         throw new IllegalStateException('Wrong App check evidence')
-    }
-}
-
-@NonCPS
-private void runtime(String raw, String observed, String ref, Map actual, String handoff) {
-    def receipt = new JsonSlurperClassic().parseText(observed)
-    def proof = new JsonSlurperClassic().parseText(raw)
-    def load = proof.isolated_load
-    if (receipt.status != 'CANDIDATE_READ_BACK' || receipt.handoff_sha256 != handoff ||
-            receipt.queue != actual.queue || !ref.endsWith("IMAGE_DIGEST=$receipt.image_digest\n") ||
-            proof.job != actual.job || proof.build != actual.build || proof.commit != actual.commit ||
-            proof.library != actual.library || proof.candidate.manifest != receipt.image_digest ||
-            load.manifest != receipt.image_digest || load.binary_verified != true || load.bootstrap_empty != true ||
-            load.health != 'PASS' || load.shutdown != 'PASS' || load.cleanup != 'PASS' || load.status != 'PASS' ||
-            load.user != '65532:65532' || load.host_mounts != 0 || load.network != 'none' ||
-            load.exit_code != 0 || load.oom_killed != false) {
-        throw new IllegalStateException('Runtime evidence does not match the uploaded candidate')
     }
 }
 

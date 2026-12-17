@@ -1,3 +1,5 @@
+import shiba.products.ShibaApp
+import shiba.source.ProductRoute
 import com.cloudbees.groovy.cps.NonCPS
 import jenkins.scm.api.SCMRevisionAction
 import org.jenkinsci.plugins.workflow.multibranch.BranchJobProperty
@@ -11,9 +13,9 @@ def call() {
 }
 
 String developRevision() {
-    String job = 'shiba-go-ditch-api-project/develop'
-    if (env.JOB_NAME != job || currentBuild.fullProjectName != job ||
-            env.BRANCH_NAME != 'develop' || env.CHANGE_ID || env.CHANGE_BRANCH ||
+    String job = ShibaApp.SOURCE_JOB
+    if (currentBuild.fullProjectName != job || !ProductRoute.source(env.JOB_NAME, env.BRANCH_NAME) ||
+            env.CHANGE_ID || env.CHANGE_BRANCH ||
             env.CHANGE_TARGET || env.TAG_NAME || !(env.BUILD_NUMBER ==~ /[1-9][0-9]*/) ||
             env.BUILD_NUMBER != currentBuild.number.toString()) {
         error('Expected the App develop branch run')
@@ -36,7 +38,7 @@ private boolean permittedCause(def cause) {
 // Only return a serializable SHA. A Library SCM action is not a product revision.
 @NonCPS
 private String revisionOf(def run, String job, String number) {
-    String source = 'shiba-go-ditch-api-project-github'
+    String source = ShibaApp.SOURCE_ID
     def branch = run.parent.getProperty(BranchJobProperty)?.branch
     def actions = run.getActions(SCMRevisionAction).findAll { it.sourceId == source }
     if (!run.isBuilding() || run.parent.fullName != job || run.number.toString() != number ||

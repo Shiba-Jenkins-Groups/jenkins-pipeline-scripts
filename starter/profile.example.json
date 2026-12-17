@@ -1,0 +1,16 @@
+{
+  "schema": "jenkins-product/v1",
+  "product": "",
+  "repository": "",
+  "sourceId": "",
+  "branch": "",
+  "sourceJob": "",
+  "scmCredentialId": "",
+  "owner": "",
+  "versionFile": "",
+  "lockFiles": [],
+  "toolchainImage": "",
+  "artifactNamespace": "",
+  "requiredTests": [],
+  "delivery": null
+}
