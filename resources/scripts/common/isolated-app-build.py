@@ -13,6 +13,7 @@ import tempfile
 
 WORK = Path('/home/jenkins/agent/workspace/isolated-app-prod')
 NODE = 'shiba-app-prod-offline'
+GO_PROCS = 2
 COMMON = Path(__file__).resolve().parent
 GO = COMMON.parent / 'go'
 TOOLS = {
@@ -94,6 +95,7 @@ def compile_once(x, work, row, pack_pin, dependency_pin, home):
                GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1',
                GIT_CONFIG_GLOBAL='/dev/null', TEST_LEVEL='coverage', SHIBA_CI_NEXUS_OFFLINE='1',
                DO_ARCHIVE_ARTIFACT_PUBLISH='false', DO_ARCHIVE_GIT_TAG='false', CI_SHARED_GO_DIR=str(GO),
+               SHIBA_OFFLINE_APP_PROCS=str(GO_PROCS), SHIBA_APP_OFFLINE_TESTS='true',
                PYTHONDONTWRITEBYTECODE='1', RELEASE_CANDIDATE_MODE='controlled-compose-v2')
 
     def run(*args, stdin=subprocess.DEVNULL, timeout=120):

@@ -33,7 +33,8 @@ monotonic_ns() {
 run_go_check() {
     local metric="$1" started stopped elapsed_ms status=0
     shift
-    if [[ "${APP_DEVELOP_CI_TIMINGS:-false}" != true ]] || ! started="$(monotonic_ns)"; then
+    if [[ "${APP_DEVELOP_CI_TIMINGS:-false}" != true && "${SHIBA_APP_OFFLINE_TESTS:-false}" != true ]] ||
+       ! started="$(monotonic_ns)"; then
         "$@"
         return
     fi
@@ -62,9 +63,14 @@ run_coverage() {
     run_go_check go_vet go vet ${GO_TEST_PKGS}
     echo "[go-test] Running unit tests with coverage (gotestsum → JUnit)..."
     mkdir -p "${WORKSPACE}/reports/junit" "${WORKSPACE}/reports/coverage"
+    # The isolated compiler may reuse package archives, never a test result.
+    local fresh=()
+    if [[ "${SHIBA_APP_OFFLINE_TESTS:-false}" == true ]]; then
+        fresh=(-count=1)
+    fi
     # shellcheck disable=SC2086
     run_go_check go_test gotestsum --format testname --junitfile "${WORKSPACE}/reports/junit/go-tests.xml" \
-        -- -coverprofile="${WORKSPACE}/coverage.out" ${GO_TEST_PKGS}
+        -- ${fresh[@]+"${fresh[@]}"} -coverprofile="${WORKSPACE}/coverage.out" ${GO_TEST_PKGS}
     # 覆蓋率總覽（僅輸出，不設門檻；門檻策略待專案成熟後補）
     go tool cover -func="${WORKSPACE}/coverage.out" | tail -1
     # Coverage HTML → 契約路徑 reports/coverage/index.html
