@@ -68,7 +68,16 @@ class Dispatch(unittest.TestCase):
             self.assertEqual(kwargs['umask'], 0o022)
             self.assertEqual(env['RELEASE_CANDIDATE_MODE'], 'controlled-compose-v2')
             self.assertIn(args[0], ['/bin/bash', '/usr/bin/python3'])
+            if '--stage' in args:
+                key = {'Test':'test','Fast Contract Test':'contract'}[args[4]]
+                reports = work / '.pipeline/candidate-stages'
+                reports.mkdir(exist_ok=True)
+                (reports / (key+'.json')).write_bytes(b.encode(dict(stage=args[4],complete=True)))
+                (reports / (key+'.log')).write_bytes(b'PASS')
             if args[-1] == 'restore':
+                (work / '.nexus-deps/offline.env').write_bytes(b'offline')
+                with (work / '.git/info/exclude').open('a') as stream:
+                    stream.write('/coverage.out\n')
                 steps.append('restore')
             elif args[-1] == worker.GO / 'go-build.sh':
                 shutil.copytree(event.work / '.gobuild', work / '.gobuild')
@@ -86,6 +95,7 @@ class Dispatch(unittest.TestCase):
                 self.assertIn(b'reports/coverage/other.html', x.git(work, 'status', '--porcelain', '-uall'))
                 unexpected.unlink()
                 self.assertEqual(x.git(work, 'status', '--porcelain'), b'')
+                (work / 'coverage.out').write_bytes(b'mode: set\n')
                 steps.append('test')
             elif args[-1] == worker.CONTRACT:
                 self.assertEqual(args[4], 'Fast Contract Test')
@@ -105,10 +115,30 @@ class Dispatch(unittest.TestCase):
              patch.object(worker.subprocess, 'run', side_effect=fixture), \
              patch('app_go_cache.warm', return_value=0), \
              patch('socket.socket', side_effect=AssertionError('unexpected network')):
+            def step(phase, previous='', pin=b.checksum(pack)):
+                return worker.run_phase(x, work, event.row, pin, b.checksum(receipt), str(work), phase, previous)
+
             with self.assertRaises(ValueError):
-                worker.compile_once(x, work, event.row, 'f'*64, b.checksum(receipt), str(work))
+                step('prepare', pin='f'*64)
             self.assertFalse((work / '.git').exists())
-            result = worker.compile_once(x, work, event.row, b.checksum(pack), b.checksum(receipt), str(work))
+            previous = step('prepare')
+            for phase in worker.PHASES[1:]:
+                with self.assertRaises(ValueError):
+                    step(phase, '0'*64)
+                if phase == 'test':
+                    binary = work / x.APP
+                    original = binary.read_bytes()
+                    binary.write_bytes(b'changed')
+                    with self.assertRaises(ValueError):
+                        step(phase, previous)
+                    binary.write_bytes(original)
+                before = previous
+                previous = step(phase, before)
+                with self.assertRaises(ValueError):
+                    step(phase, before)
+            path = work / '.pipeline/compilation.json'
+            self.assertEqual(previous, b.checksum(path))
+            result = b.document(path.read_bytes())
         self.assertEqual(steps, ['restore', 'build', 'test', 'contract', 'archive', 'manifest'])
         content = work / '.pipeline/context-export/export.json'
         self.assertFalse(result['release_authority'])

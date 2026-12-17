@@ -43,10 +43,28 @@ def response = "IMAGE_REF=localhost:9290/shiba-go-ditch-api-project/prod/2.3.4:1
 binding.setVariable('node', { String role, Closure c -> env.NODE_NAME=role; calls << role; c() })
 binding.setVariable('ws', { String path, Closure c -> work=path; c() })
 binding.setVariable('pwd', { -> work })
-for (def fn in ['withEnv','stage','timeout','waitUntil']) {
+for (def fn in ['timeout','waitUntil']) {
     binding.setVariable(fn, { def value, Closure c -> c() })
 }
-binding.setVariable('sh', { String cmd -> calls << cmd })
+def active = ''
+def inputs = []
+def phases = []
+def broken = false
+binding.setVariable('stage', { String value, Closure c -> active = value; c() })
+binding.setVariable('withEnv', { List value, Closure c ->
+    inputs << value.find { it.startsWith('APP_PRIOR_SHA256=') }
+    c()
+})
+binding.setVariable('sh', { def spec ->
+    String cmd = spec instanceof Map ? spec.script : spec.toString()
+    calls << cmd
+    if (cmd.startsWith('/usr/bin/python3 -IB /opt/shiba/library/scripts/common/isolated-app-build.py ')) {
+        assert spec.returnStdout && spec.label
+        phases << [active,cmd.tokenize(' ').last()]
+        return broken ? 'bad' : ('a'*64 + '\n')
+    }
+    return ''
+})
 binding.setVariable('junit', { Map args -> calls << args.testResults })
 binding.setVariable('readFile', { String name ->
     if (name == '/run/shiba-app-compile/admission.json') return JsonOutput.toJson(pin)
@@ -69,7 +87,9 @@ binding.setVariable('stash', { Map data -> calls << data.name })
 binding.setVariable('unstash', { String data -> calls << data })
 invoke.invoke(lane, actual)
 assert calls[0] == 'shiba-app-prod-offline'
-assert calls.contains('/usr/bin/python3 -IB /opt/shiba/library/scripts/common/isolated-app-build.py')
+assert phases == [['Nexus dependencies','prepare'],['Offline App compilation','compile'],['Test','test'],
+                  ['Fast Contract Test','contract'],['Package / Publish / Tag','package']]
+assert inputs == ['APP_PRIOR_SHA256='] + (['APP_PRIOR_SHA256=' + 'a'*64] * 4)
 assert calls.count('app-compile') == 2
 assert calls.contains('shiba-app-prod-transfer')
 assert calls.last() == 'image-ref.txt,reply/submission.json,reply/handoff.json'
@@ -82,6 +102,9 @@ def rejects = {
     }
     false
 }
+broken = true
+assert rejects()
+broken = false
 pin.queue = 26
 assert rejects()
 pin.queue = actual.queue

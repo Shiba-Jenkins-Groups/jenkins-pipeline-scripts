@@ -56,18 +56,35 @@ private Map checked(String raw, Map actual) {
     return pin
 }
 
+private String compilerStep(Map pin, Map actual, String phase, String prior, String label) {
+    String digest = ''
+    withEnv(["GIT_COMMIT=$actual.commit", "SOURCE_TREE=$pin.tree", "SOURCE_RUN=$pin.run",
+             "SOURCE_LIBRARY=$actual.library", "SOURCE_VERSION=$pin.version",
+             "SOURCE_PACK_SHA256=$pin.source_pack_sha256", "DEPENDENCY_RECEIPT_SHA256=$pin.dependency_sha256",
+             "APP_PRIOR_SHA256=$prior"]) {
+        digest = sh(returnStdout:true, label:label,
+                script:'/usr/bin/python3 -IB /opt/shiba/library/scripts/common/isolated-app-build.py ' + phase).trim()
+    }
+    if (!(digest ==~ /[a-f0-9]{64}/)) {
+        error("Invalid receipt for App compiler step $phase")
+    }
+    return digest
+}
+
 private void dispatch(Map actual) {
     Map pin = [:]
     String worker = '/home/jenkins/agent/workspace/isolated-app-prod'
     node('shiba-app-prod-offline') {
         ws(worker) {
+            String prior = ''
             stage('App source admission') {
                 if (env.NODE_NAME != 'shiba-app-prod-offline' || pwd() != worker) {
                     error('Expected single-use App compiler')
                 }
                 // Applied by the trusted owner after source scan and Nexus retrieval.
                 pin = checked(readFile('/run/shiba-app-compile/admission.json'), actual)
-                sh "echo '$pin.source_pack_sha256  .pipeline/source.pack' | sha256sum -c -"
+                sh label:'Verify Git source pack from the isolated supplier',
+                   script:"echo '$pin.source_pack_sha256  .pipeline/source.pack' | sha256sum -c -"
             }
             stage('Secret Scan') {
                 sh "echo '$pin.secret_scan_sha256  /run/shiba-app-compile/gitleaks-report.json' | sha256sum -c -"
@@ -77,22 +94,23 @@ private void dispatch(Map actual) {
             }
             stage('Nexus dependencies') {
                 sh "echo '$pin.dependency_sha256  .nexus-deps/receipt.json' | sha256sum -c -"
+                prior = compilerStep(pin, actual, 'prepare', prior, 'Checkout offline Git pack and restore Nexus dependencies')
             }
             stage('Offline App compilation') {
-                withEnv(["GIT_COMMIT=$actual.commit", "SOURCE_TREE=$pin.tree", "SOURCE_RUN=$pin.run",
-                         "SOURCE_LIBRARY=$actual.library", "SOURCE_VERSION=$pin.version",
-                         "SOURCE_PACK_SHA256=$pin.source_pack_sha256", "DEPENDENCY_RECEIPT_SHA256=$pin.dependency_sha256"]) {
-                    sh '/usr/bin/python3 -IB /opt/shiba/library/scripts/common/isolated-app-build.py'
-                }
+                prior = compilerStep(pin, actual, 'compile', prior, 'Build the App binary')
             }
             stage('Test') {
+                prior = compilerStep(pin, actual, 'test', prior, 'Run Go vet, tests and coverage')
                 junit allowEmptyResults:false, testResults:'reports/junit/go-tests.xml'
                 checkStage(readFile('.pipeline/candidate-stages/test.json'), 'Test', actual)
             }
             stage('Fast Contract Test') {
+                prior = compilerStep(pin, actual, 'contract', prior, 'Check contracts and service control artifact')
                 checkStage(readFile('.pipeline/candidate-stages/contract.json'), 'Fast Contract Test', actual)
             }
             stage('Package / Publish / Tag') {
+                prior = compilerStep(pin, actual, 'package', prior, 'Package the verified binary for BuildKit')
+                sh "echo '$prior  .pipeline/compilation.json' | sha256sum -c -"
                 writeFile file:'.pipeline/prod-source.json', text:JsonOutput.toJson(pin)
                 sh 'cp /run/shiba-app-compile/gitleaks-report.json gitleaks-report.json'
                 archiveArtifacts artifacts: '.pipeline/prod-source.json,gitleaks-report.json,.pipeline/compilation.json,.pipeline/candidate.json,.pipeline/candidate-artifact,.pipeline/candidate-stages/*,reports/junit/go-tests.xml,.nexus-deps/receipt.json',

@@ -9,11 +9,12 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 
 WORK = Path('/home/jenkins/agent/workspace/isolated-app-prod')
 NODE = 'shiba-app-prod-offline'
-GO_PROCS = 2
+GO_PROCS = 4
 COMMON = Path(__file__).resolve().parent
 GO = COMMON.parent / 'go'
 TOOLS = {
@@ -68,7 +69,23 @@ def boundary():
                         for row in Path('/proc/net/ipv6_route').read_text().splitlines()), 'external route')
 
 
-def compile_once(x, work, row, pack_pin, dependency_pin, home):
+PHASES = ('prepare', 'compile', 'test', 'contract', 'package')
+FILES = {
+    'prepare': ('.nexus-deps/offline.env',),
+    'compile': ('.gobuild/app',),
+    'test': ('.pipeline/candidate-stages/test.json', '.pipeline/candidate-stages/test.log',
+             'reports/junit/go-tests.xml', 'reports/coverage/index.html', 'coverage.out'),
+    'contract': ('.pipeline/candidate-stages/contract.json', '.pipeline/candidate-stages/contract.log',
+                 'dist/service-control/manifest.json', 'dist/service-control/owner-darwin-arm64'),
+}
+
+
+def run_phase(x, work, row, pack_pin, dependency_pin, home, phase, previous):
+    """Only Jenkins holds the digest of the last completed phase across shell calls."""
+    require(phase in PHASES, 'unknown compiler step')
+    index = PHASES.index(phase)
+    require((index == 0 and previous == '') or (index > 0 and x.hex_id(previous)),
+            'unexpected previous phase')
     b = x.b
     for pin in (pack_pin, dependency_pin):
         require(x.hex_id(pin), 'missing upstream digest')
@@ -76,9 +93,13 @@ def compile_once(x, work, row, pack_pin, dependency_pin, home):
     generation = work / '.pipeline'
     pack = generation / 'source.pack'
     bundle = work / '.nexus-deps/bundle.tar'
-    require({f.name for f in work.iterdir()} == {'.nexus-deps', '.pipeline'}, 'dirty compiler workspace')
-    b.inventory(generation, {'source.pack'})
-    b.inventory(bundle.parent, {'bundle.tar', 'receipt.json'})
+    target = generation / ('compilation.json' if phase == 'package' else f'phase-{phase}.json')
+    require(not os.path.lexists(target) and not os.path.lexists(target.with_suffix('.pending')),
+            'phase already attempted')
+    if not index:
+        require({f.name for f in work.iterdir()} == {'.nexus-deps', '.pipeline'}, 'dirty compiler workspace')
+        b.inventory(generation, {'source.pack'})
+        b.inventory(bundle.parent, {'bundle.tar', 'receipt.json'})
     b.regular(pack, 512 << 20)
     b.regular(bundle, 768 << 20)
     receipt = x.read(work, x.RECEIPT, 65536)
@@ -99,55 +120,98 @@ def compile_once(x, work, row, pack_pin, dependency_pin, home):
                PYTHONDONTWRITEBYTECODE='1', RELEASE_CANDIDATE_MODE='controlled-compose-v2')
 
     def run(*args, stdin=subprocess.DEVNULL, timeout=120):
-        subprocess.run(args, check=True, timeout=timeout, env=env, cwd=work, stdin=stdin, umask=0o022)
+        subprocess.run(args, check=True, timeout=timeout, env=env, cwd=work, stdin=stdin,
+                       stdout=sys.stderr, umask=0o022)
 
-    run('/usr/bin/git', 'init', '-q', '--template=')
-    with pack.open('rb') as f:
-        run('/usr/bin/git', 'index-pack', '--stdin', stdin=f)
-    (work / '.git/shallow').write_text(commit + '\n')
-    roots = x.git(work, 'ls-tree', '--name-only', commit).decode().splitlines()
-    require(not set(roots).intersection({'.pipeline', '.ci-tools', '.nexus-deps', '.gobuild', 'reports', 'dist'})
-            and x.git(work, 'rev-parse', commit + '^{tree}').decode().strip() == row['tree'], 'wrong source tree')
-    # Owner builds after the two generated test reports. Never ignore their
-    # parent directories or omit a change to any tracked source file.
-    (work / '.git/info').mkdir(exist_ok=True)
-    with (work / '.git/info/exclude').open('x') as stream:
-        stream.write('/reports/junit/go-tests.xml\n/reports/coverage/index.html\n')
-    run('/usr/bin/git', 'checkout', '-q', '--detach', commit)
-    run('/usr/bin/git', 'fsck', '--strict', '--no-dangling')
-    require(not x.git(work, 'status', '--porcelain') and not x.git(work, 'remote')
-            and all(b.sha(x.read(work, key, 2 << 20)) == digest for key, digest in deps['inputs'].items())
-            and x.read(work, 'VERSION', 256).decode().strip() == row['version'], 'changed prod source')
-    run('/usr/bin/python3', '-IB', 'scripts/ci/nexus-deps.py', 'restore', timeout=650)
-    import app_go_cache
-    archives = app_go_cache.warm(work, deps)
-    print(f'[app-compile] admitted package archives={archives}', flush=True)
-    run('/bin/bash', GO / 'go-build.sh', timeout=1100)
-    artifact = b.checksum(work / x.APP)
+    def check_source():
+        require(x.git(work, 'rev-parse', 'HEAD').decode().strip() == commit
+                and x.git(work, 'rev-parse', 'HEAD^{tree}').decode().strip() == row['tree']
+                and not x.git(work, 'status', '--porcelain') and not x.git(work, 'remote')
+                and all(b.sha(x.read(work, key, 2 << 20)) == digest for key, digest in deps['inputs'].items())
+                and x.read(work, 'VERSION', 256).decode().strip() == row['version'], 'changed prod source')
+
+    def snapshot(until):
+        pins = {}
+        for key in PHASES[:until]:
+            for name in FILES[key]:
+                path = work / name
+                b.regular(path, 512 << 20)
+                pins[name] = b.checksum(path)
+        return dict(schema='app-compiler-phase/v1', identity=row, phase=PHASES[until-1],
+                    source_pack_sha256=pack_pin, dependency_sha256=dependency_pin,
+                    go_procs=GO_PROCS, files=pins, release_authority=False)
+
+    def confirm_prior():
+        check_source()
+        if index:
+            name = '.pipeline/phase-' + PHASES[index-1] + '.json'
+            raw = x.read(work, name, 65536, mode=0o600)
+            require(b.sha(raw) == previous and raw == b.encode(snapshot(index)),
+                    'changed upstream compiler output')
+
     candidate = ('/usr/bin/python3', '-IB', COMMON / 'release-candidate.py')
-    # No implicit waiver, publication or dashboard success on a failed check.
-    run(*candidate, '--stage', 'Test', 'run', '--', '/bin/bash', GO / 'go-test.sh', timeout=1850)
-    run(*candidate, '--stage', 'Fast Contract Test', 'run', '--', '/bin/bash', '-c', CONTRACT, timeout=1850)
+    if index:
+        confirm_prior()
+    if phase == 'prepare':
+        start = time.monotonic()
+        run('/usr/bin/git', 'init', '-q', '--template=')
+        with pack.open('rb') as f:
+            run('/usr/bin/git', 'index-pack', '--stdin', stdin=f)
+        (work / '.git/shallow').write_text(commit + '\n')
+        roots = x.git(work, 'ls-tree', '--name-only', commit).decode().splitlines()
+        require(not set(roots).intersection({'.pipeline', '.ci-tools', '.nexus-deps', '.gobuild', 'reports', 'dist'})
+                and x.git(work, 'rev-parse', commit + '^{tree}').decode().strip() == row['tree'], 'wrong source tree')
+        # Owner builds after the two generated test reports. Never ignore their
+        # parent directories or omit a change to any tracked source file.
+        (work / '.git/info').mkdir(exist_ok=True)
+        with (work / '.git/info/exclude').open('x') as stream:
+            stream.write('/reports/junit/go-tests.xml\n/reports/coverage/index.html\n')
+        run('/usr/bin/git', 'checkout', '-q', '--detach', commit)
+        run('/usr/bin/git', 'fsck', '--strict', '--no-dangling')
+        check_source()
+        print(f'[ci-timing] offline_git_checkout_seconds={time.monotonic()-start:.3f}', file=sys.stderr)
+        start = time.monotonic()
+        run('/usr/bin/python3', '-IB', 'scripts/ci/nexus-deps.py', 'restore', timeout=650)
+        import app_go_cache
+        archives = app_go_cache.warm(work, deps)
+        print(f'[ci-timing] restore_seconds={time.monotonic()-start:.3f} package_archives={archives}',
+              file=sys.stderr)
+    elif phase == 'compile':
+        run('/bin/bash', GO / 'go-build.sh', timeout=1100)
+    elif phase == 'test':
+        run(*candidate, '--stage', 'Test', 'run', '--', '/bin/bash', GO / 'go-test.sh', timeout=1850)
+    elif phase == 'contract':
+        run(*candidate, '--stage', 'Fast Contract Test', 'run', '--', '/bin/bash', '-c', CONTRACT, timeout=1850)
+    if phase != 'package':
+        confirm_prior()
+        return b.persist(target, snapshot(index + 1))
+
+    artifact = b.checksum(work / x.APP)
     run('/bin/bash', GO / 'go-archive.sh', timeout=120)
     run(*candidate, 'manifest')
+    confirm_prior()
     require(not x.git(work, 'status', '--porcelain') and b.checksum(generation / 'candidate-artifact') == artifact
             and b.checksum(work / x.RECEIPT) == dependency_pin, 'post-test artifact or dependency drift')
     generation.chmod(0o700)
     doc = x.export(work, generation / 'context-export', row, artifact)
-    return dict(schema='shiba-offline-compilation/v1', identity=row, source_pack_sha256=pack_pin,
+    report = dict(schema='shiba-offline-compilation/v1', identity=row, source_pack_sha256=pack_pin,
                 artifact_sha256=artifact, export_sha256=b.sha(b.encode(doc)),
                 candidate_sha256=b.checksum(generation / 'candidate.json'), dependency_sha256=dependency_pin,
                 package_sha256=doc['reports'][x.PACKAGE], release_authority=False)
+    return b.persist(target, report)
 
 
 if __name__ == '__main__':
     require(sys.flags.isolated and sys.dont_write_bytecode and not sys.flags.optimize
-            and sys.version_info >= (3, 11) and len(sys.argv) == 1, 'isolated Python worker required')
+            and sys.version_info >= (3, 11) and len(sys.argv) == 2, 'isolated Python worker required')
     row = identity(os.environ)
     boundary()
     sys.path.insert(0, '/opt/shiba/isolated-builder')
     import export_context as exporter
-    with tempfile.TemporaryDirectory(prefix='app-prod-') as home:
-        output = compile_once(exporter, WORK, row, os.environ['SOURCE_PACK_SHA256'],
-                              os.environ['DEPENDENCY_RECEIPT_SHA256'], home)
-        print(exporter.b.persist(WORK / '.pipeline/compilation.json', output))
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix='app-prod-', dir=WORK.parents[1]) as home:
+        digest = run_phase(exporter, WORK, row, os.environ['SOURCE_PACK_SHA256'],
+                           os.environ['DEPENDENCY_RECEIPT_SHA256'], home, sys.argv[1],
+                           os.environ.get('APP_PRIOR_SHA256', ''))
+    print(f'[ci-timing] {sys.argv[1]}_seconds={time.monotonic()-start:.3f}', file=sys.stderr)
+    print(digest)
