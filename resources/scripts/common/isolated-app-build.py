@@ -117,6 +117,9 @@ def compile_once(x, work, row, pack_pin, dependency_pin, home):
             and all(b.sha(x.read(work, key, 2 << 20)) == digest for key, digest in deps['inputs'].items())
             and x.read(work, 'VERSION', 256).decode().strip() == row['version'], 'changed prod source')
     run('/usr/bin/python3', '-IB', 'scripts/ci/nexus-deps.py', 'restore', timeout=650)
+    import app_go_cache
+    archives = app_go_cache.warm(work, deps)
+    print(f'[app-compile] admitted package archives={archives}', flush=True)
     run('/bin/bash', GO / 'go-build.sh', timeout=1100)
     artifact = b.checksum(work / x.APP)
     candidate = ('/usr/bin/python3', '-IB', COMMON / 'release-candidate.py')

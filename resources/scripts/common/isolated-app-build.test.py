@@ -103,6 +103,7 @@ class Dispatch(unittest.TestCase):
 
         with patch.object(worker, 'TOOLS', {k: b.sha(b'lock\n') for k in worker.TOOLS}), \
              patch.object(worker.subprocess, 'run', side_effect=fixture), \
+             patch('app_go_cache.warm', return_value=0), \
              patch('socket.socket', side_effect=AssertionError('unexpected network')):
             with self.assertRaises(ValueError):
                 worker.compile_once(x, work, event.row, 'f'*64, b.checksum(receipt), str(work))
