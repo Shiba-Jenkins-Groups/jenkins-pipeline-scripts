@@ -39,7 +39,8 @@ def call(Map config = [:]) {
                 try {
                     ['release-provisional-rollback-job.py', 'release-deploy.py', 'release-promotion.py', 'release-gate.py',
                      'release-rebuild.py', 'release-evidence.py', 'release-app-binding.py', 'release-app-binding-rollback.py',
-                     'release-owner-predecessor.py', 'xml_limits.py'].each { name ->
+                     'release-owner-predecessor.py', 'release-omlx-admission.py', 'release-omlx-rollback-1164.py',
+                     'xml_limits.py'].each { name ->
                         writeFile file: "control/${name}", text: libraryResource("scripts/common/${name}")
                     }
                     writeFile file: 'operator-review.json', text: review

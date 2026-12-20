@@ -100,6 +100,8 @@ def issue(document, key, now, *, review_sha, author, operation, build, library, 
             and native_target["image_id"] == qualification["previous"]["image_id"],
             "preserved native predecessor does not belong to the prior successful App")
     verify_binding_review(native_root, qualification, payload)
+    if qualification["candidate"]["version"] == "1.1.64":
+        load("release-omlx-rollback-1164.py").review(payload, qualification, runtime, native_root, prior_owner)
 
     # These are read-only checks. The execution path repeats the checks under
     # the owner's lifecycle and resource locks before claiming any mutation.
@@ -141,6 +143,9 @@ def verify_result(qualified, signed, key, *, author, operation, build, library):
             and bind.get("restored_container_id") == observed["container_id"]
             and bind.get("owner_binary_sha256") == admission["owner_predecessor"]["binary_sha256"],
             "rollback receipt lacks the prior healthy App and predecessor Owner")
+    if expected["candidate"]["version"] == "1.1.64":
+        load("release-omlx-rollback-1164.py").proof(bind["prior_owner_verification"], admission["owner_predecessor"],
+                                                  expected["transaction_id"], observed["container_id"])
 
 
 def main():

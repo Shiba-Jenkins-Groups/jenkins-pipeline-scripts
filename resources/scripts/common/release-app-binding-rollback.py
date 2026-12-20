@@ -50,6 +50,7 @@ class Rollback:
         self.grant, self.qualified, self.previous_request = grant, qualified, previous_request
         self.previous, self.candidate = qualified["previous"], qualified["candidate"]
         self.io, self.load_prior, self.verify_prior = io, load_prior, verify_prior
+        self.pair1164 = None
         self.t = B.AppBinding(previous_request, runtime, lifecycle_fd, io)
         self.t.id = qualified["transaction_id"]
         require(isinstance(self.t.id, str) and TX.fullmatch(self.t.id), "invalid_rollback_transaction")
@@ -241,6 +242,10 @@ class Rollback:
                 "rollback_predecessor_owner_target_or_scope_changed")
         self.verify_prior_scope(archived[0], archived[1], archived[2])
         self.prior_consumers = archived[3]
+        if self.candidate["version"] == "1.1.64":
+            self.pair1164 = import_neighbor("release-omlx-rollback-1164.py")
+            self.pair1164.review(grant, self.qualified, t.runtime, t.root, self.prior)
+            self.pair1164.measure(self)  # Before claiming the binding, pausing the Owner or stopping the App.
 
     def verify_prior_scope(self, config, registry, installed):
         changed = {"executable", "driver_directory", "omlx_startup_approval", "services"}
@@ -292,7 +297,10 @@ class Rollback:
         consumers = copy.deepcopy(self.prior_consumers)
         app = copy.deepcopy(self.prior_target)
         app["id"] = stopped["container_id"]
-        self.verify_container(self.io.app(t, app["id"]), stopped, app, stopped=True)
+        raw = self.io.app(t, app["id"])
+        self.verify_container(raw, stopped, app, stopped=True)
+        if self.pair1164:
+            self.pair1164.container(self, raw, created=True)
         self.restored = app
         new_key = "docker:" + self.engine + ":" + app["id"]
         self.reserve_restored_key(new_key)
@@ -350,6 +358,10 @@ class Rollback:
         require(isinstance(proof, dict) and proof.get("owner_config_sha256") ==
                 B.sha(B.read(self.t.owner_directory / "owner.json")),
                 "rollback_prior_owner_approval_identity_changed")
+        if self.pair1164:
+            self.pair1164.current(self.grant)
+            self.pair1164.proof(proof, self.grant["owner"], self.t.id, self.restored["id"])
+            return
         if self.prior.installed.get("omlx_enforcement") is not True:
             require(proof.get("configuration_valid") is True and set(proof) ==
                     {"owner_config_sha256", "configuration_valid"}, "rollback_prior_owner_config_unverified")
@@ -423,7 +435,10 @@ class Rollback:
         B.sync(t.backup)
         t.owner_before = dict(t.owner_before, binary_sha256=self.grant["owner"]["binary_sha256"])
         try:
-            self.prior_verification = self.verify_prior(self.prior, t.owner_directory / "owner.json")
+            if self.pair1164:
+                self.prior_verification = self.pair1164.measure(self)
+            else:
+                self.prior_verification = self.verify_prior(self.prior, t.owner_directory / "owner.json")
             self.assert_prior_approval()
             t.event("rollback-prior-owner-approval-verified", evidence=self.prior_verification)
             self.resumed = self.io.resume(t)
@@ -444,6 +459,8 @@ class Rollback:
         self.engine_image()
         raw = self.io.app(t, healthy["container_id"])
         self.verify_container(raw, healthy, self.restored)
+        if self.pair1164:
+            self.pair1164.container(self, raw, created=False)
         require(raw["State"].get("Running") is True and not raw["State"].get("Restarting")
                 and raw["State"].get("Health", {}).get("Status") == "healthy", "rollback_restored_app_not_healthy")
         self.assert_restored_binding()
@@ -476,6 +493,9 @@ class Rollback:
                   "backup": str(self.t.backup) if self.claimed else None, "automatic_rollback": False,
                   "automatic_retry": False, "admission_released": self.completed, "released_fences": self.released,
                   "code": str(error) if isinstance(error, B.BindingError) else type(error).__name__}
+        if (self.pair1164 and isinstance(error, self.pair1164.b.BindingError)
+                and re.fullmatch(r"offline_pair_[a-z_]+", str(error))):
+            public["code"] = str(error)
         if self.claimed:
             try:
                 B.create(self.t.backup / "failure.json", B.encoded(public) + b"\n")

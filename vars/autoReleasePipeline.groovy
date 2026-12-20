@@ -33,6 +33,11 @@ def call(Map config = [:]) {
     def normalRelease = releaseBuild || releaseCommit
     def releaseMode = params.PROD_RELEASE_MODE?.toString() ?: ''
     def preparedCoordinator = params.PREPARED_COORDINATOR_BUILD?.toString() ?: ''
+    // This one-release route is not an alias for prepared releases or incident work.
+    def offlineOwner = releaseCommit == '6ea3458a48b18f6757044bc3261b3b31ecad98f6'
+    if (offlineOwner && (releaseMode || preparedCoordinator || releaseBuild != '460' || env.BUILD_NUMBER != '316')) {
+        error('Shiba 1.1.64 requires the reviewed normal source and original coordinator')
+    }
     def prepareOnly = releaseMode == 'prepare'
     def resumePrepared = releaseMode == 'resume'
     def priorPreparation = config.priorPreparation
@@ -466,6 +471,11 @@ python3 control/release-promotion.py ''' + promotionCommand + ''' --source devel
                 }
                 return
             }
+            if (offlineOwner && (formalProdBuild != 274 || promotion.payload.version != '1.1.64' ||
+                promotion.payload.previous_prod_commit != '8a81c616a91f782a1268cfd55a9491cd9e4c2750' ||
+                promotion.payload.source_commit != releaseCommit || promotion.payload.library_revision != config.libraryRevision)) {
+                error('Shiba 1.1.64 promotion differs from the registered operation')
+            }
             finalizeRelease(config, control, incident309)
             stage('Archive Nexus Product Delivery Evidence') {
                 boolean archived = false
@@ -486,6 +496,7 @@ python3 control/release-promotion.py ''' + promotionCommand + ''' --source devel
                     archiveArtifacts artifacts: 'nexus-delivery-evidence.json', allowEmptyArchive: false
                     archived = true
                 }
+                if (offlineOwner && !archived) { error('Missing original candidate publication receipt') }
                 if (incident309) {
                     if (!archived) { error('Incident must have an automatic Nexus archive') }
                     checkIncidentArchive309()
@@ -505,6 +516,9 @@ python3 control/release-promotion.py handoff --promotion promotion.json --finali
 '''
                 }
                 archiveArtifacts artifacts: 'deployment-request.json', allowEmptyArchive: false
+            }
+            if (offlineOwner) {
+                issueOfflineOwner()
             }
             def deployed
             try {
@@ -1071,5 +1085,20 @@ python3 -IB control/release-evidence.py inspect --jenkins-url "$RELEASE_JENKINS_
             text(name: 'SIGNED_RELEASE_REQUEST', value: readFile('deployment-request.json'))])
         currentBuild.description = "1.1.61 prod #271 original digest, owner #${deployed.number}"
         if (deployed.number != expectedOwner || deployed.result != 'SUCCESS') { error('Owner did not confirm deployment') }
+    }
+}
+
+// The owner provider reads the authenticated upstream archives. Neither the
+// request nor a key is ever exported as a parameter to either signing job.
+def issueOfflineOwner() {
+    def jobs = ['shiba-host-approval-sign-only', 'shiba-native-owner-activation-authority']
+    for (String folder : jobs) {
+        stage("Shiba 1.1.64 " + folder) {
+            def target = "shiba-release-automation/" + folder + "/omlx-owner-1164"
+            def child = build(job: "/" + target, wait: true, propagate: false, quietPeriod: 0)
+            if (child.fullProjectName != target || child.number != 1 || child.result != 'SUCCESS') {
+                error('Controlled native Owner issuance failed')
+            }
+        }
     }
 }

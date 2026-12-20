@@ -551,6 +551,17 @@ def execute(signed, key, source, runtime, state, engine_id, now, output, *, prel
             # across the unchanged source's recursive deploy entry and then
             # hands only the App Docker identity to the installed native owner.
             # Legacy installations without global admission return None.
+            admitted_pair = None
+            if request["version"] == "1.1.64" or request.get("promotion", {}).get("payload", {}).get("source_commit") == (
+                    "6ea3458a48b18f6757044bc3261b3b31ecad98f6"):
+                require(startup_contract and preload is not None and not recovering and not rebuilding,
+                        "offline Owner requires normal verified preload")
+                spec = importlib.util.spec_from_file_location(
+                    "offline_admission", Path(__file__).with_name("release-omlx-admission.py"))
+                offline = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(offline)
+                admitted_pair = offline.admit(signed, runtime, previous)
+                request_identity(signed, key, dt.datetime.now(dt.timezone.utc))
             binding = begin_app_binding(request, runtime, fd)
             require(not startup_contract or binding is not None, "owner startup deployment contract requires managed App binding")
             request_identity(signed, key, dt.datetime.now(dt.timezone.utc))
@@ -617,6 +628,8 @@ def execute(signed, key, source, runtime, state, engine_id, now, output, *, prel
             except BaseException as error:
                 record.update(status="FAILED", mutation_may_have_started=True,
                               follow_up="Preserve runtime, deploy journal and migration evidence; explicit authorization required")
+                if admitted_pair is not None and record.get("deployment_phase") == "finalize":
+                    record["offline_pair_1164"] = admitted_pair
                 if isinstance(getattr(error, 'receipt', None), dict):
                     record['app_binding'] = error.receipt
                 raise
@@ -743,6 +756,12 @@ def execute_provisional_rollback(signed, key, source, runtime, state, engine_id,
             claim = hashlib.sha256((ROLLBACK_EXECUTION + ":" + transaction_id).encode()).hexdigest()[:40]
             require(not state.exists(claim), "provisional rollback already claimed; inspect preserved evidence")
             previous = rollback_previous_request(grant, review, key)
+            paired = None
+            if failed_app["version"] == "1.1.64":
+                spec = importlib.util.spec_from_file_location(
+                    "paired_recovery", Path(__file__).with_name("release-omlx-rollback-1164.py"))
+                paired = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(paired)
             require_rollback_app_ref(runtime, previous["image"])
             previous_image_id = image_identity(previous)
             require(previous_image_id == prior["image_id"], "exact prior App image is no longer available")
@@ -810,7 +829,11 @@ def execute_provisional_rollback(signed, key, source, runtime, state, engine_id,
                 require(stopped and prepared is None, "rollback prepare is not once after candidate stop")
                 assert_writer(None)
                 rollback_phase("rollback-create", failed_app["container_id"], env, inherited)
-                prepared = final_identity(previous, previous_image_id, runtime, require_health=False, require_running=False)
+                if paired:
+                    target = target_container(containers(), runtime, require_running=False)
+                    prepared = paired.prepared(target, environment(target), prior, previous, image_identity(previous))
+                else:
+                    prepared = final_identity(previous, previous_image_id, runtime, require_health=False, require_running=False)
                 require(SHA256.fullmatch(prepared["container_id"]) and prepared["container_id"] not in
                         {failed_app["container_id"], prior["container_id"]}, "rollback did not create a distinct prior App container")
                 assert_writer(None)
@@ -836,12 +859,15 @@ def execute_provisional_rollback(signed, key, source, runtime, state, engine_id,
                         and binding.get("owner_binary_sha256") == grant["owner"]["binary_sha256"]
                         and binding.get("heartbeat") == 200, "rollback native Owner or prior App restoration is unconfirmed")
                 proof = binding.get("prior_owner_verification", {})
-                require(isinstance(proof, dict) and SHA256.fullmatch(proof.get("owner_config_sha256", ""))
-                        and ((proof.get("configuration_valid") is True and set(proof) == {"owner_config_sha256", "configuration_valid"})
-                             or (proof.get("source") == "nexus" and gate.timestamp(proof["expires_at"]) > dt.datetime.now(dt.timezone.utc)
-                                 and all(type(proof.get(name)) is int and proof[name] > 0
-                                         for name in ("approval_sequence", "revocation_sequence")))),
-                        "rollback predecessor Owner approval proof is missing or expired")
+                if paired:
+                    paired.proof(proof, grant["owner"], transaction_id, healthy["container_id"])
+                else:
+                    require(isinstance(proof, dict) and SHA256.fullmatch(proof.get("owner_config_sha256", ""))
+                            and ((proof.get("configuration_valid") is True and set(proof) == {"owner_config_sha256", "configuration_valid"})
+                                 or (proof.get("source") == "nexus" and gate.timestamp(proof["expires_at"]) > dt.datetime.now(dt.timezone.utc)
+                                     and all(type(proof.get(name)) is int and proof[name] > 0
+                                             for name in ("approval_sequence", "revocation_sequence")))),
+                            "rollback predecessor Owner approval proof is missing or expired")
                 require_rollback_app_ref(runtime, previous["image"])
                 record.update(status="SUCCESS", phase="complete", observed=healthy, app_binding=binding)
             except BaseException as error:
