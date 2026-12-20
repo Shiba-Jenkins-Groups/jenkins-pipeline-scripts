@@ -551,6 +551,16 @@ def execute(signed, key, source, runtime, state, engine_id, now, output, *, prel
             # across the unchanged source's recursive deploy entry and then
             # hands only the App Docker identity to the installed native owner.
             # Legacy installations without global admission return None.
+            if request["version"] == "1.1.64" or request.get("promotion", {}).get("payload", {}).get("source_commit") == (
+                    "fe66855f494d6c9ed33ef61de96b20fd2a124ab6"):
+                require(startup_contract and preload is not None and not recovering and not rebuilding,
+                        "offline Owner requires normal verified preload")
+                spec = importlib.util.spec_from_file_location(
+                    "offline_admission", Path(__file__).with_name("release-omlx-admission.py"))
+                offline = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(offline)
+                offline.admit(signed, runtime, previous)
+                request_identity(signed, key, dt.datetime.now(dt.timezone.utc))
             binding = begin_app_binding(request, runtime, fd)
             require(not startup_contract or binding is not None, "owner startup deployment contract requires managed App binding")
             request_identity(signed, key, dt.datetime.now(dt.timezone.utc))

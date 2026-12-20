@@ -75,7 +75,8 @@ def call(Map config = [:]) {
                     stage('Verify Signed Deployment Request') {
                         ['release-gate.py', 'release-promotion.py', 'release-deploy.py', 'release-askpass.sh', 'release-rebuild.py',
                          'release-recovery.py', 'release-evidence.py', 'xml_limits.py',
-                         'release-finalization.py', 'release-app-binding.py', 'release-binding-repair.py'].each { name ->
+                         'release-finalization.py', 'release-app-binding.py', 'release-binding-repair.py',
+                         'release-owner-predecessor.py', 'release-omlx-admission.py'].each { name ->
                             writeFile file: "control/${name}", text: libraryResource("scripts/common/${name}")
                         }
                         if (committed105) {
